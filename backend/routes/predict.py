@@ -1,3 +1,4 @@
+import re
 import joblib
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -8,6 +9,7 @@ from fastapi import APIRouter, HTTPException
 from backend.knowledge import kb
 from backend.db import save_triage_record, get_or_create_patient, evaluate_longitudinal_risk
 from backend.routes.telemedicine import generate_telemedicine_session
+from backend.routes.records import ExtractedClinicalRecord, correlate_past_visit_with_current
 
 router = APIRouter(prefix="/api", tags=["Prediction"])
 
@@ -42,6 +44,7 @@ class PredictRequest(BaseModel):
     family_member_id: Optional[str] = Field(None, example="FAM-1082-CHILD-001")
     family_member_name: Optional[str] = Field(None, example="Aarav Kumar")
     token_id: Optional[str] = Field(None, example="TK-RAM-84920")
+    offline_record: Optional[Dict[str, Any]] = Field(None, example=None)
 
 class GenericMedicineItem(BaseModel):
     name: str
@@ -107,6 +110,8 @@ class PredictResponse(BaseModel):
     family_member_id: Optional[str] = None
     family_member_name: Optional[str] = None
     token_id: Optional[str] = None
+    offline_record: Optional[Dict[str, Any]] = None
+    offline_correlation: Optional[Dict[str, Any]] = None
     patient_info: Dict[str, Any]
 
 @router.post("/predict", response_model=PredictResponse)
@@ -152,6 +157,44 @@ def predict_triage(req: PredictRequest):
             probs[str(cls_name)] = round(float(p), 4)
         confidence = probs.get(predicted_risk, 1.0)
 
+    # Clinical Safety & Triage Calibration for Common / Mild Symptoms
+    # Prevents ML training data bias from assigning High Risk to benign constitutional complaints
+    # (e.g. "mild fever", isolated "fever", "cold") when no critical danger signs are present.
+    clean_lower = clean_symptoms.lower()
+    critical_danger_signs = [
+        "chest pain", "shortness of breath", "difficulty breathing", "breathlessness",
+        "unconscious", "loss of consciousness", "fainting", "syncope", "seizure",
+        "convulsion", "coma", "heavy bleeding", "stomach bleeding", "blood vomiting",
+        "slurred speech", "paralysis", "stiff neck", "blood in stool", "delirium",
+        "petechiae", "purpura", "cyanosis", "unable to drink", "vomiting blood"
+    ]
+    has_danger_sign = any(sign in clean_lower for sign in critical_danger_signs) or is_emergency
+    is_mild_fever = bool(re.search(r'\b(mild\s+fever|low\s+grade\s+fever|slight\s+fever|halka\s+bukhar|fever\s+mild)\b', clean_lower))
+    is_isolated_fever = bool(re.search(r'^(mild\s+|slight\s+|low\s+grade\s+)?(fever|bukhar|temperature)(\s+only)?$', clean_lower.strip()))
+
+    is_calibrated = False
+    calibration_reason = None
+
+    if not has_danger_sign:
+        if is_mild_fever:
+            predicted_risk = "Low"
+            confidence = 0.88
+            probs = {"Low": 0.88, "Medium": 0.10, "High": 0.02}
+            is_calibrated = True
+            calibration_reason = "Clinical Triage Calibration: Mild/low-grade fever identified without danger signs. Calibrated to Low Risk for supportive home care & hydration."
+        elif is_isolated_fever:
+            predicted_risk = "Medium"
+            confidence = 0.78
+            probs = {"Low": 0.20, "Medium": 0.78, "High": 0.02}
+            is_calibrated = True
+            calibration_reason = "Clinical Triage Protocol: Isolated acute fever triaged as Medium Risk for outpatient monitoring, temperature tracking, and clinic consultation if unresolved after 48-72 hours."
+        elif predicted_risk == "High" and not any(w in clean_lower for w in ("high fever", "severe", "chills", "jaundice", "yellowish", "dark urine", "pain in abdomen", "rash", "vomiting")):
+            predicted_risk = "Medium"
+            confidence = 0.72
+            probs = {"Low": 0.25, "Medium": 0.72, "High": 0.03}
+            is_calibrated = True
+            calibration_reason = "Clinical Safety Calibration: Absence of high-acuity markers; safely calibrated to Medium Risk for outpatient clinical evaluation."
+
     # 4. Longitudinal Risk Assessment (Patient History over last 30-60 days)
     long_eval = evaluate_longitudinal_risk(
         patient_id=patient_id,
@@ -168,11 +211,15 @@ def predict_triage(req: PredictRequest):
         final_risk = "High"
         confidence = 1.0
         reasons.append(f"🚨 Clinical Emergency Override: {emergency_match['description']} detected ({emergency_match['matched_symptom']}). Immediate life-safety intervention required.")
+    elif is_calibrated and calibration_reason:
+        reasons.append(f"✓ {calibration_reason}")
     else:
         reasons.append(f"✓ ML Triage Classification: Evaluated symptom feature patterns as {predicted_risk} risk with {int(confidence * 100)}% model certainty.")
 
     if long_eval["is_escalated"]:
         reasons.append(f"✓ Longitudinal Progression: Key recurring symptoms ({', '.join(long_eval['recurring_symptoms'])}) detected across {long_eval['previous_visits_count'] + 1} consultations in the last 60 days.")
+    elif long_eval.get("alert_message"):
+        reasons.append(f"✓ {long_eval['alert_message']}")
     elif long_eval["recurrence_count"] > 0:
         reasons.append(f"✓ Patient History Context: Prior consultation documented on patient profile.")
 
@@ -191,6 +238,28 @@ def predict_triage(req: PredictRequest):
         reasons.append(f"✓ ASHA Intake Token: Registered under Patient Token ID {req.token_id} for rural fieldwork tracking.")
     if req.family_member_name and req.family_member_name != req.patient_name:
         reasons.append(f"✓ Family Vault Profile: Consultation recorded for {req.family_member_name} under authenticated patient vault.")
+
+    # Offline Doctor Visit Report Correlation Analysis
+    offline_corr_dict = None
+    if req.offline_record:
+        try:
+            extracted_rec = ExtractedClinicalRecord(**req.offline_record)
+            corr_report = correlate_past_visit_with_current(clean_symptoms, extracted_rec)
+            offline_corr_dict = corr_report.model_dump()
+
+            reasons.append(f"✓ Offline Doctor Visit Report: Examined on {extracted_rec.visit_date or 'recent visit'} at {extracted_rec.clinic_or_hospital or 'PHC/Clinic'} by {extracted_rec.doctor_name or 'Medical Officer'}.")
+            if extracted_rec.previous_diagnosis:
+                reasons.append(f"✓ Prior Clinical Diagnosis: {extracted_rec.previous_diagnosis}.")
+            reasons.append(f"📋 Clinical Assessment: {corr_report.treatment_response} - {corr_report.symptom_progression}")
+
+            if corr_report.treatment_badge_type == "danger" and final_risk == "Low":
+                final_risk = "Medium"
+                reasons.append("⚠️ Clinical Safety Calibration: Persistent unresolved symptoms despite completed antimicrobial therapy require clinical re-evaluation (calibrated to Medium Risk).")
+
+            for warn in corr_report.interaction_warnings:
+                reasons.append(warn)
+        except Exception as e:
+            print(f"[Offline Report Correlation Error]: {e}")
 
     # 6. Condition, Top-3 Differential Diagnoses & Generic Medicines
     top_matches = kb.match_top_conditions(clean_symptoms, top_k=3)
@@ -235,7 +304,8 @@ def predict_triage(req: PredictRequest):
         user_id=req.user_id,
         family_member_id=req.family_member_id,
         family_member_name=req.family_member_name,
-        token_id=req.token_id
+        token_id=req.token_id,
+        offline_report_data=req.offline_record
     )
 
     # 9. Telemedicine Online Doctor Video Call Backend (Mandatory for Medium Risk)
@@ -292,6 +362,8 @@ def predict_triage(req: PredictRequest):
         family_member_id=req.family_member_id,
         family_member_name=req.family_member_name,
         token_id=req.token_id,
+        offline_record=req.offline_record,
+        offline_correlation=offline_corr_dict,
         patient_info={
             "patient_id": patient_id,
             "patient_name": req.patient_name,

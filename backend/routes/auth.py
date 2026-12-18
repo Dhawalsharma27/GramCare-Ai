@@ -14,7 +14,12 @@ from backend.db import (
     get_patient_tokens_by_asha,
     get_token_by_id,
     get_vault_records_for_user,
-    get_user_by_username_or_phone
+    get_user_by_username_or_phone,
+    get_all_users,
+    get_all_patient_tokens,
+    get_all_consultation_records_admin,
+    get_admin_system_stats,
+    get_triage_records
 )
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication & Family Vault"])
@@ -34,6 +39,13 @@ ACTIVE_SESSIONS: Dict[str, Dict[str, Any]] = {
         "full_name": "Ramesh Kumar",
         "role": "patient",
         "village": "Shivpur"
+    },
+    "DEMO-ADMIN-TOKEN": {
+        "user_id": "ADM-001",
+        "username": "admin@gramcare.gov.in",
+        "full_name": "Dr. Dhawal Sharma (Chief Medical Admin)",
+        "role": "admin",
+        "village": "State Health Directorate"
     }
 }
 
@@ -246,8 +258,68 @@ def list_tokens_for_asha(asha_worker_id: str = Query(..., example="ASHA-782")):
 
 @router.get("/tokens/{token_id}")
 def verify_token(token_id: str):
-    """Verifies and fetches a patient token."""
-    token = get_token_by_id(token_id)
+    """Verifies and fetches a patient token along with their previous visit consultations."""
+    clean_id = token_id.strip()
+    token = get_token_by_id(clean_id)
     if not token:
-        raise HTTPException(status_code=404, detail=f"Token '{token_id}' not found.")
-    return {"status": "success", "token": token}
+        raise HTTPException(status_code=404, detail=f"Token '{clean_id}' not found.")
+    records = get_triage_records(token_id=clean_id, limit=20)
+    return {
+        "status": "success",
+        "token": token,
+        "records": records,
+        "visits_count": len(records)
+    }
+
+# ==============================================================================
+# Administrator Master Universal Endpoints (Full Access to Everything & Anyone)
+# ==============================================================================
+
+@router.get("/admin/stats")
+def get_admin_stats():
+    """Admin endpoint: Get aggregate counts, role splits, risk levels, and coverage."""
+    stats = get_admin_system_stats()
+    return {"status": "success", "stats": stats}
+
+@router.get("/admin/users")
+def list_all_system_users(limit: int = Query(100, ge=1, le=500)):
+    """Admin endpoint: Universal directory of all registered patients, ASHA workers, and administrators."""
+    users = get_all_users(limit=limit)
+    # Augment with family member counts for patient accounts
+    for u in users:
+        if u["role"] == "patient":
+            fam = get_family_members(u["user_id"])
+            u["family_count"] = len(fam)
+            u["family_members"] = fam
+        else:
+            u["family_count"] = 0
+            u["family_members"] = []
+    return {
+        "status": "success",
+        "count": len(users),
+        "users": users
+    }
+
+@router.get("/admin/tokens")
+def list_all_system_tokens(limit: int = Query(100, ge=1, le=500)):
+    """Admin endpoint: Master registry of all patient intake tokens issued across all field workers."""
+    tokens = get_all_patient_tokens(limit=limit)
+    return {
+        "status": "success",
+        "count": len(tokens),
+        "tokens": tokens
+    }
+
+@router.get("/admin/records")
+def list_all_records_admin(
+    limit: int = Query(150, ge=1, le=500),
+    search: Optional[str] = Query(None, description="Search across names, villages, conditions, tokens, or IDs"),
+    risk_level: Optional[str] = Query(None, description="Filter by risk acuity (High, Medium, Low)")
+):
+    """Admin endpoint: Universal stream of every consultation in the system across all users, tokens, and villages."""
+    records = get_all_consultation_records_admin(limit=limit, search=search, risk_level=risk_level)
+    return {
+        "status": "success",
+        "count": len(records),
+        "records": records
+    }

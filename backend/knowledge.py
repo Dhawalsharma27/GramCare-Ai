@@ -1,5 +1,5 @@
+import csv
 import re
-import pandas as pd
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
@@ -14,30 +14,61 @@ class KnowledgeBase:
         if not csv_path.exists():
             return
         
-        df = pd.read_csv(csv_path)
-        # Group by disease to collect unique descriptions and precautions
-        for disease, group in df.groupby("disease"):
-            row = group.iloc[0]
-            # Gather unique symptom keywords across rows for this disease
-            all_symptoms = set()
-            for s in group["symptoms"].dropna():
-                for sym in str(s).split(","):
-                    clean_sym = sym.strip().lower()
-                    if clean_sym:
-                        all_symptoms.add(clean_sym)
-            
-            precautions = []
-            for i in range(1, 5):
-                col = f"Precaution_{i}"
-                if col in row and pd.notna(row[col]) and str(row[col]).strip():
-                    precautions.append(str(row[col]).strip().capitalize())
+        grouped: Dict[str, Dict[str, Any]] = {}
+        with open(csv_path, mode="r", encoding="utf-8", errors="replace") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                disease = (row.get("disease") or "").strip()
+                if not disease:
+                    continue
+                if disease not in grouped:
+                    precautions = []
+                    for i in range(1, 5):
+                        val = (row.get(f"Precaution_{i}") or "").strip()
+                        if val and val.lower() != "nan":
+                            precautions.append(val.capitalize())
+                    desc = (row.get("Description") or "").strip()
+                    if desc.lower() == "nan":
+                        desc = ""
+                    risk = (row.get("risk_level") or "").strip()
+                    if not risk or risk.lower() == "nan":
+                        risk = "Medium"
+                    grouped[disease] = {
+                        "disease": disease,
+                        "description": desc,
+                        "precautions": precautions,
+                        "symptoms_set": set(),
+                        "risk_level": risk,
+                    }
+                s = (row.get("symptoms") or "").strip()
+                if s and s.lower() != "nan":
+                    for sym in s.split(","):
+                        clean_sym = sym.strip().lower()
+                        if clean_sym:
+                            grouped[disease]["symptoms_set"].add(clean_sym)
 
+        for disease, info in grouped.items():
             self.disease_data[disease] = {
-                "disease": disease,
-                "description": str(row["Description"]) if pd.notna(row.get("Description")) else "",
-                "precautions": precautions,
-                "symptoms": list(all_symptoms),
-                "risk_level": str(row["risk_level"]) if pd.notna(row.get("risk_level")) else "Medium"
+                "disease": info["disease"],
+                "description": info["description"],
+                "precautions": info["precautions"],
+                "symptoms": list(info["symptoms_set"]),
+                "risk_level": info["risk_level"],
+            }
+
+        # Add essential primary rural healthcare condition: Viral Fever / Acute Febrile Illness
+        if "Viral Fever" not in self.disease_data:
+            self.disease_data["Viral Fever"] = {
+                "disease": "Viral Fever",
+                "description": "Viral Fever (Acute Febrile Illness) is a common self-limiting infection caused by seasonal or airborne viruses. It typically presents with mild to moderate fever, generalized body aches, fatigue, headache, and mild cough, usually resolving within 3 to 5 days with hydration, rest, and antipyretics.",
+                "precautions": [
+                    "Drink plenty of fluids (boiled water, ORS, fresh fruit juices)",
+                    "Take adequate rest in a well-ventilated room",
+                    "Sponge body with lukewarm water if temperature exceeds 101°F",
+                    "Monitor temperature every 4 to 6 hours and consult clinic if fever exceeds 3 days"
+                ],
+                "symptoms": ["fever", "mild fever", "body ache", "fatigue", "headache", "weakness", "chills", "mild cough", "loss of appetite"],
+                "risk_level": "Low"
             }
 
     def check_emergency_override(self, symptoms: str) -> Optional[Dict[str, Any]]:
@@ -89,6 +120,20 @@ class KnowledgeBase:
         if not user_words:
             return []
 
+        # Hallmark clinical signs required for severe / chronic diseases to prevent false alarms
+        # on generic constitutional symptoms like isolated fever, mild cough, or headache.
+        hallmarks = {
+            "AIDS": {"patches", "throat", "extra", "marital", "contacts", "wasting"},
+            "hepatitis A": {"jaundice", "yellowish", "yellowing", "dark", "urine"},
+            "Hepatitis B": {"jaundice", "yellowish", "yellowing", "dark", "urine"},
+            "Hepatitis C": {"jaundice", "yellowish", "yellowing", "dark", "urine"},
+            "Hepatitis D": {"jaundice", "yellowish", "yellowing", "dark", "urine"},
+            "Hepatitis E": {"jaundice", "yellowish", "yellowing", "dark", "urine"},
+            "Alcoholic hepatitis": {"alcohol", "fluid", "overload", "swelling", "distention"},
+            "Tuberculosis": {"phlegm", "blood", "sputum", "sweats", "weight", "loss", "night"},
+            "Pneumonia": {"phlegm", "breathlessness", "difficulty", "breathing", "crackles", "chest"}
+        }
+
         scored_matches = []
 
         for disease, data in self.disease_data.items():
@@ -100,9 +145,22 @@ class KnowledgeBase:
             if intersection:
                 # Jaccard index + weighting for disease name mentions
                 jaccard = len(intersection) / (len(user_words) + len(disease_words) - len(intersection))
-                name_bonus = 0.3 if any(w in disease.lower() for w in user_words) else 0.0
-                final_score = jaccard + name_bonus
-                scored_matches.append((final_score, data))
+                name_bonus = 0.35 if any(w in disease.lower() for w in user_words) else 0.0
+                score = jaccard + name_bonus
+
+                # Clinical Specificity Rule: Downweight high-risk/chronic diseases if hallmark symptoms are absent
+                if disease in hallmarks:
+                    has_hallmark = bool(user_words.intersection(hallmarks[disease]))
+                    if not has_hallmark:
+                        # Heavy penalty if user only has generic symptoms (fever, cough, body ache)
+                        score *= 0.15
+
+                # Prior boost for common acute benign infections when symptoms are general
+                if disease in ("Viral Fever", "Common Cold"):
+                    if any(w in ("fever", "bukhar", "cold", "cough", "mild", "ache", "chills", "fatigue", "body") for w in user_words):
+                        score *= 1.4
+
+                scored_matches.append((score, data))
 
         if not scored_matches:
             # Fallback if no exact symptom word matched
@@ -201,7 +259,7 @@ class KnowledgeBase:
             selected_meds = catalog["gastro"]
         elif "asthma" in cond or "bronch" in cond:
             selected_meds = catalog["asthma"]
-        elif "malaria" in cond or "dengue" in cond or "typhoid" in cond:
+        elif "malaria" in cond or "dengue" in cond or "typhoid" in cond or "fever" in cond:
             selected_meds = catalog["fever"]
         elif "arthritis" in cond or "osteo" in cond or "spondyl" in cond:
             selected_meds = catalog["arthritis"]

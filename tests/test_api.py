@@ -445,6 +445,184 @@ def test_dynamic_triage_result_translation():
     assert "referral_facility" in data
     print(f"✅ Dynamic Triage Medical Guidance Translation passed (Condition: {data['condition']}, Precautions: {data['precautions'][0]})")
 
+def test_patient_registry_privacy_isolation():
+    # 1. User/Patient default self registry
+    res = client.get("/api/patients?role=patient&user_id=USR-1082")
+    assert res.status_code == 200
+    p_data = res.json()
+    assert len(p_data) == 1
+    assert p_data[0]["relation"].lower() == "self"
+    print("✅ User Self Registry Scoping passed: Exclusively returns Self record")
+
+    # 2. User Family Member profile registry
+    # First get family members for USR-1082
+    f_res = client.get("/api/auth/family?user_id=USR-1082")
+    assert f_res.status_code == 200
+    members = f_res.json()["family_members"]
+    spouse = next((m for m in members if m["relation"] == "Spouse"), members[0])
+    
+    res_fam = client.get(f"/api/patients?role=patient&user_id=USR-1082&family_member_id={spouse['member_id']}")
+    assert res_fam.status_code == 200
+    fam_data = res_fam.json()
+    assert len(fam_data) == 1
+    assert fam_data[0]["patient_id"] == spouse["member_id"]
+    assert fam_data[0]["name"] == spouse["name"]
+    print(f"✅ User Family Registry Scoping passed: Exclusively returns records for {spouse['name']} ({spouse['relation']})")
+
+    # 3. ASHA Worker locked registry without token
+    res_asha_locked = client.get("/api/patients?role=asha&asha_worker_id=ASHA-782")
+    assert res_asha_locked.status_code == 200
+    assert len(res_asha_locked.json()) == 0
+    print("✅ ASHA Worker Token-Gate passed: Patient records locked without verified Token Number")
+
+    # 4. ASHA Worker registry with specific token
+    # Create or use token
+    tok_res = client.post("/api/auth/asha/generate-token", json={
+        "patient_name": "Ganga Bai",
+        "phone": "9823456789",
+        "village": "Shivpur",
+        "age": 42,
+        "gender": "Female",
+        "asha_worker_id": "ASHA-782"
+    })
+    assert tok_res.status_code == 200
+    tok_id = tok_res.json()["token"]["token_id"]
+
+    res_asha_tok = client.get(f"/api/patients?role=asha&asha_worker_id=ASHA-782&token_id={tok_id}")
+    assert res_asha_tok.status_code == 200
+    asha_tok_data = res_asha_tok.json()
+    assert len(asha_tok_data) == 1
+    assert asha_tok_data[0]["token_id"] == tok_id
+    assert asha_tok_data[0]["name"] == "Ganga Bai"
+    print(f"✅ ASHA Token Registry Isolation passed: Exclusively returns records for Token {tok_id}")
+
+    # 5. System Administrator Universal Access
+    res_admin = client.get("/api/patients?role=admin")
+    assert res_admin.status_code == 200
+    admin_data = res_admin.json()
+    assert len(admin_data) > 1
+    print(f"✅ Universal Administrator Access passed: Retrieved {len(admin_data)} records across all roles")
+
+    # 6. Scoped Timeline Privacy
+    tl_res = client.get(f"/api/patients/{tok_id}/timeline?role=asha&token_id={tok_id}")
+    assert tl_res.status_code == 200
+    tl_data = tl_res.json()
+    assert "timeline" in tl_data
+    print(f"✅ Timeline Privacy Scoping passed for Token {tok_id}")
+
+def test_offline_doctor_visit_report_and_correlation():
+    # 1. Sample Slips Directory
+    sample_res = client.get("/api/records/sample-slips")
+    assert sample_res.status_code == 200
+    samples = sample_res.json()
+    assert len(samples) >= 3
+    assert any(s["id"] == "phc_bronchitis" for s in samples)
+    print(f"✅ Sample Doctor Slips Directory verified ({len(samples)} clinical slips available)")
+
+    # 2. Clinical Entity Extraction from Slip
+    sample_slip = next(s for s in samples if s["id"] == "phc_bronchitis")
+    extract_res = client.post("/api/records/extract-clinical-info", json={"text": sample_slip["raw_text"], "filename": "sample_phc.txt"})
+    assert extract_res.status_code == 200
+    record = extract_res.json()
+    assert "Dr. R. Sharma" in record["doctor_name"]
+    assert "PHC" in record["clinic_or_hospital"]
+    assert "Bronchitis" in record["previous_diagnosis"]
+    assert len(record["prescribed_medicines"]) >= 2
+    assert record["savings_summary"] is not None
+    assert record["savings_summary"]["total_savings_rupees"] > 0
+    print(f"✅ Clinical Entity Extraction passed: {record['doctor_name']} | {record['previous_diagnosis']} | Jan Aushadhi Savings: ₹{record['savings_summary']['total_savings_rupees']} ({record['savings_summary']['savings_percentage']}%)")
+
+    # 3. Clinical Correlation & Medication Cross-Analysis
+    corr_res = client.post("/api/records/correlate", json={
+        "current_symptoms": "high fever, severe cough, throat pain",
+        "extracted_record": record
+    })
+    assert corr_res.status_code == 200
+    corr = corr_res.json()
+    assert "Unresolved" in corr["treatment_response"] or "Persistent" in corr["treatment_response"]
+    assert corr["treatment_badge_type"] == "danger"
+    assert len(corr["persisting_symptoms"]) >= 1
+    assert len(corr["medication_audit"]) >= 2
+    print(f"✅ Clinical Correlation passed: '{corr['treatment_response']}' (Persisting: {', '.join(corr['persisting_symptoms'])})")
+
+    # 4. Multi-part File Upload (Image / Document OCR parse)
+    dummy_image_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00`\x00`\x00\x00\xff\xdb\x00C\x00"
+    upload_res = client.post(
+        "/api/records/parse-file",
+        files={"file": ("prescription_scan.jpg", dummy_image_bytes, "image/jpeg")}
+    )
+    assert upload_res.status_code == 200
+    uploaded_record = upload_res.json()
+    assert uploaded_record["doctor_name"] is not None
+    print(f"✅ Prescription Image Upload & OCR Parsing passed ({uploaded_record['source_filename']})")
+
+    # 5. Integrated AI Triage with Attached Offline Doctor Report
+    triage_payload = {
+        "patient_name": "Ramesh Kumar Offline Test",
+        "symptoms": "high fever for 4 days, persistent cough, weakness",
+        "village": "Rampur",
+        "age": 45,
+        "offline_record": record
+    }
+    triage_res = client.post("/api/predict", json=triage_payload)
+    assert triage_res.status_code == 200
+    triage_data = triage_res.json()
+    assert triage_data["offline_correlation"] is not None
+    assert triage_data["offline_correlation"]["treatment_badge_type"] == "danger"
+    assert any("Offline Doctor Visit Report" in r for r in triage_data["risk_reasons"])
+    print(f"✅ AI Triage Integration with Offline Report passed: Risk = {triage_data['risk_level']}, Correlated Dx = {record['previous_diagnosis']}")
+
+def test_emergency_pre_admission_and_casualty_flow():
+    # 1. Nearby Hospital Directory
+    hosp_res = client.get("/api/emergency/hospitals")
+    assert hosp_res.status_code == 200
+    hospitals = hosp_res.json()
+    assert len(hospitals) >= 3
+    assert any("Civil Hospital" in h["name"] for h in hospitals)
+    print(f"✅ Emergency Hospital Directory verified: {len(hospitals)} facilities ready")
+
+    # 2. Emergency Pre-Admission with 108 Ambulance Dispatch & Zero-Wait Paperwork Bypass
+    admit_payload = {
+        "patient_name": "Radha Bai Verma",
+        "age": 58,
+        "gender": "Female",
+        "phone": "9826011223",
+        "village": "Durg East",
+        "risk_level": "High",
+        "emergency_override": True,
+        "symptoms": "Severe acute crushing chest pain, dyspnea, cold diaphoresis",
+        "vitals": {"bp": "165/105", "hr": 118, "spo2": 89, "temp": 99.1},
+        "allergies": ["Penicillin"],
+        "comorbidities": ["Hypertension", "Type 2 Diabetes"],
+        "hospital_name": hospitals[0]["name"],
+        "offline_record_summary": "Prior prescription: Tab Amlodipine 5mg OD; persistent hypertension reported by offline doctor"
+    }
+
+    admit_res = client.post("/api/emergency/pre-admit", json=admit_payload)
+    assert admit_res.status_code == 200
+    admit_data = admit_res.json()
+
+    assert admit_data["success"] is True
+    assert admit_data["token_id"].startswith("EMG-")
+    assert "Red Flag" in admit_data["trauma_bay"] or "Bay" in admit_data["trauma_bay"]
+    assert "108" in admit_data["ambulance_unit"]
+    assert admit_data["security_hash"].startswith("SHA256:")
+    assert admit_data["dispatch_status"] == "DISPATCHED_EN_ROUTE"
+    token_id = admit_data["token_id"]
+    print(f"✅ Emergency 108 Ambulance & Pre-Admission created: Token {token_id}, Bay: {admit_data['trauma_bay']}, Ambulance: {admit_data['ambulance_unit']}")
+
+    # 3. Hospital Casualty Intake Feed
+    feed_res = client.get("/api/emergency/casualty-feed")
+    assert feed_res.status_code == 200
+    feed_data = feed_res.json()
+    assert len(feed_data) >= 1
+    found = any(item["token_id"] == token_id for item in feed_data)
+    assert found is True
+    admitted_item = next(item for item in feed_data if item["token_id"] == token_id)
+    assert admitted_item["patient_name"] == "Radha Bai Verma"
+    assert admitted_item["security_hash"].startswith("SHA256:")
+    print(f"✅ Hospital Casualty Live Feed verified: Patient {admitted_item['patient_name']} pre-filled in trauma bay {admitted_item['trauma_bay']} with zero-wait status")
+
 if __name__ == "__main__":
     init_db()
     print("🚀 Running GramCare AI Advanced Feature Test Suite...\n")
@@ -455,15 +633,20 @@ if __name__ == "__main__":
     test_medium_risk_telemedicine()
     test_authentication_token_and_family_vault()
     test_google_authentication()
+    test_patient_registry_privacy_isolation()
     test_multilingual_language_directory()
     test_chhattisgarhi_and_hindi_translation()
     test_batch_translation_and_ui_dictionary()
     test_dynamic_triage_result_translation()
     test_top3_differential_diagnoses()
     test_allergy_filtering()
+    test_offline_doctor_visit_report_and_correlation()
+    test_emergency_pre_admission_and_casualty_flow()
     rec_id = test_longitudinal_risk_escalation()
     test_analytics_and_referral_loop(rec_id)
-    print("\n🎉 ALL ADVANCED GRAMCARE AI TESTS (MULTILINGUAL, TRANSLATION API, AUTH & FAMILY VAULT) PASSED WITH 100% SUCCESS!")
+    print("\n🎉 ALL ADVANCED GRAMCARE AI TESTS (MULTILINGUAL, TRANSLATION API, AUTH, OFFLINE DOCTOR OCR, EMERGENCY PRE-ADMIT & FAMILY VAULT) PASSED WITH 100% SUCCESS!")
+
+
 
 
 

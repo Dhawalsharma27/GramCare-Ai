@@ -21,6 +21,8 @@ from backend.routes.analytics import router as analytics_router
 from backend.routes.telemedicine import router as telemedicine_router
 from backend.routes.auth import router as auth_router
 from backend.routes.translate import router as translate_router
+from backend.routes.records import router as records_router
+from backend.routes.emergency import router as emergency_router
 
 try:
     if hasattr(sys.stdout, 'reconfigure'):
@@ -61,6 +63,8 @@ app.include_router(voice_router)
 app.include_router(telemedicine_router)
 app.include_router(auth_router)
 app.include_router(translate_router)
+app.include_router(records_router)
+app.include_router(emergency_router)
 
 @app.get("/api/health")
 def health_check():

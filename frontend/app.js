@@ -4,29 +4,28 @@
 
 // Application State
 const state = {
-  currentRole: 'asha', // 'asha' or 'patient'
-  currentLang: 'en',   // 'en' or 'hi'
+  currentRole: 'patient', // 'patient', 'asha', or 'admin'
+  currentLang: 'en',      // 'en' or 'hi'
   activeTab: 'triage',
   isRecording: false,
   recognition: null,
   activePatientId: null,
   lastPrediction: null,
-  currentUser: {
-    user_id: 'ASHA-782',
-    username: 'asha@gramcare.gov.in',
-    full_name: 'Sunita Devi (ASHA Worker #782)',
-    role: 'asha',
-    village: 'Rampur'
-  },
-  sessionToken: 'DEMO-ASHA-TOKEN',
-  activeTokenId: 'TK-RAM-84920',
+  currentUser: null,      // Starts null: Login Gateway is presented first
+  sessionToken: null,
+  currentGatewayRole: 'patient',
+  activeTokenId: null,
   familyMembers: [],
   activeFamilyMember: null,
   ashaTokens: [],
   tempModalLang: 'en',
   preferredEngine: 'auto',
   languagesList: [],
-  translationsCache: {}
+  translationsCache: {},
+  adminStats: null,
+  adminRecords: [],
+  adminUsers: [],
+  adminTokens: []
 };
 
 // --- Initialization ---
@@ -36,8 +35,7 @@ document.addEventListener('DOMContentLoaded', () => {
   checkApiHealth();
   setupPatientSearch();
   setupOfflineSync();
-  updateAuthBadge();
-  loadAshaTokens();
+  initAuthGate();
 });
 
 // --- Speech Recognition (Web Speech API with Fallback) ---
@@ -163,10 +161,12 @@ function switchMainTab(tabName) {
     loadPatientRegistry();
   } else if (tabName === 'analytics') {
     loadAnalyticsDashboard();
+  } else if (tabName === 'admin') {
+    loadAdminDashboard();
   }
 }
 
-// --- Mode Toggle: ASHA Worker vs. Patient Mode ---
+// --- Mode Toggle: ASHA Worker vs. Patient Mode vs. Admin Mode ---
 function toggleRoleMode(targetRole) {
   if (targetRole) {
     state.currentRole = targetRole;
@@ -184,7 +184,17 @@ function toggleRoleMode(targetRole) {
   const ashaTokenBox = document.getElementById('asha-token-box');
   const familyVaultBox = document.getElementById('family-vault-box');
 
-  if (state.currentRole === 'patient') {
+  if (state.currentRole === 'admin') {
+    if (roleTitle) roleTitle.innerText = 'System Administrator (Master Access)';
+    if (roleHeadline) roleHeadline.innerHTML = '<span>🛡️</span> Master Administration & Universal Oversight';
+    if (roleSubtext) roleSubtext.innerText = 'Full universal supervisory access to every record, patient vault, and token in the system.';
+    if (modeBtnLabel) modeBtnLabel.innerText = 'Switch to User View';
+    if (lookupGroup) lookupGroup.style.display = 'block';
+    if (patientIdDisplay) patientIdDisplay.style.display = 'inline-flex';
+    if (vulnBox) vulnBox.style.display = 'block';
+    if (ashaTokenBox) ashaTokenBox.style.display = 'block';
+    if (familyVaultBox) familyVaultBox.style.display = 'none';
+  } else if (state.currentRole === 'patient') {
     if (roleTitle) roleTitle.innerText = 'Patient Self-Service Mode';
     if (roleHeadline) roleHeadline.innerHTML = '<span>🌱</span> Patient Self-Care & Assessment';
     if (roleSubtext) roleSubtext.innerText = 'Check health symptoms for Self and Family Members with isolated private records and generic medicine guidance.';
@@ -1155,6 +1165,14 @@ async function submitTriage() {
 
     renderTriageResults(data);
 
+    // Auto-refresh isolated history records for patient or ASHA token
+    if (state.currentRole === 'patient' && state.currentUser) {
+      const memId = state.activeFamilyMember ? (state.activeFamilyMember.relation === 'Self' ? 'SELF' : state.activeFamilyMember.member_id) : 'SELF';
+      loadIsolatedVaultRecords(state.currentUser.user_id, memId);
+    } else if (state.currentRole === 'asha' && state.activeTokenId) {
+      lookupAndLoadAshaToken(state.activeTokenId, true);
+    }
+
   } catch (err) {
     alert(`Triage Error: ${err.message}`);
     console.error('Triage submission failed:', err);
@@ -1429,47 +1447,231 @@ async function loadAnalyticsDashboard() {
 }
 
 // --- Patient Registry ---
+// ==========================================================================
+// Patient Registry Controller (Login-Based Privacy Isolation)
+// ==========================================================================
+
+state.registryFamilyMemberId = 'SELF';
+state.registryTokenId = null;
+state.registryAdminSearch = '';
+state.registryAdminRisk = 'all';
+
 async function loadPatientRegistry() {
   const tbody = document.getElementById('patient-table-body');
+  const emptyCard = document.getElementById('registry-empty-card');
+  const emptySubtext = document.getElementById('registry-empty-subtext');
+  const scopeBadge = document.getElementById('registry-scope-badge');
+  const scopeSubtitle = document.getElementById('registry-scope-subtitle');
+  const boundaryBar = document.getElementById('registry-boundary-bar');
+  const boundaryText = document.getElementById('registry-boundary-text');
+  const boundaryIcon = document.getElementById('registry-boundary-icon');
+  const countPill = document.getElementById('registry-count-pill');
+  const userBox = document.getElementById('registry-user-controls');
+  const ashaBox = document.getElementById('registry-asha-controls');
+  const adminBox = document.getElementById('registry-admin-controls');
+
   if (!tbody) return;
 
-  tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 24px;">Loading patient registry...</td></tr>';
+  if (emptyCard) emptyCard.style.display = 'none';
+  tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 24px;">Loading privacy-isolated patient registry...</td></tr>';
+
+  const role = state.currentUser ? state.currentUser.role : state.currentRole;
+
+  // 1. Role-specific UI setup
+  if (role === 'patient') {
+    if (userBox) userBox.style.display = 'block';
+    if (ashaBox) ashaBox.style.display = 'none';
+    if (adminBox) adminBox.style.display = 'none';
+
+    if (scopeBadge) {
+      scopeBadge.innerHTML = '🔒 User Privacy Mode';
+      scopeBadge.style.background = '#e0f2fe';
+      scopeBadge.style.color = '#0369a1';
+    }
+    if (scopeSubtitle) {
+      const uName = state.currentUser ? state.currentUser.full_name : 'Registered User';
+      scopeSubtitle.innerText = `Data restricted to ${uName} and chosen family member profile only.`;
+    }
+
+    // Make sure family members list is loaded
+    if (!state.familyMembers || state.familyMembers.length === 0) {
+      const uid = state.currentUser ? state.currentUser.user_id : 'USR-1082';
+      await loadFamilyMembers(uid);
+    }
+    renderRegistryFamilyPills();
+
+  } else if (role === 'asha') {
+    if (userBox) userBox.style.display = 'none';
+    if (ashaBox) ashaBox.style.display = 'block';
+    if (adminBox) adminBox.style.display = 'none';
+
+    if (scopeBadge) {
+      scopeBadge.innerHTML = '🎟️ Token Privacy Mode';
+      scopeBadge.style.background = '#f0fdfa';
+      scopeBadge.style.color = '#0f766e';
+    }
+    if (scopeSubtitle) {
+      scopeSubtitle.innerText = 'Records are strictly scoped according to Patient Token Number. No access to other tokens.';
+    }
+
+    if (!state.ashaTokens || state.ashaTokens.length === 0) {
+      await loadAshaTokens();
+    }
+    renderRegistryQuickTokens();
+
+  } else if (role === 'admin') {
+    if (userBox) userBox.style.display = 'none';
+    if (ashaBox) ashaBox.style.display = 'none';
+    if (adminBox) adminBox.style.display = 'block';
+
+    if (scopeBadge) {
+      scopeBadge.innerHTML = '🛡️ Universal Admin Access';
+      scopeBadge.style.background = '#faf5ff';
+      scopeBadge.style.color = '#7e22ce';
+    }
+    if (scopeSubtitle) {
+      scopeSubtitle.innerText = 'Chief Medical Administrator: Universal visibility across all patients, family vaults, and tokens.';
+    }
+  }
+
+  // 2. Build Query Parameters
+  const queryParams = new URLSearchParams();
+  queryParams.set('role', role);
+
+  if (role === 'patient') {
+    const uid = state.currentUser ? state.currentUser.user_id : 'USR-1082';
+    queryParams.set('user_id', uid);
+    if (state.registryFamilyMemberId) {
+      queryParams.set('family_member_id', state.registryFamilyMemberId);
+    }
+  } else if (role === 'asha') {
+    const wid = state.currentUser ? state.currentUser.user_id : 'ASHA-782';
+    queryParams.set('asha_worker_id', wid);
+    if (state.registryTokenId) {
+      queryParams.set('token_id', state.registryTokenId);
+    }
+  } else if (role === 'admin') {
+    if (state.registryAdminSearch) queryParams.set('search', state.registryAdminSearch);
+  }
 
   try {
-    const res = await fetch('/api/patients?limit=50');
-    if (!res.ok) throw new Error('Failed to load patient records');
-    const patients = await res.json();
+    const res = await fetch(`/api/patients?${queryParams.toString()}`);
+    if (!res.ok) throw new Error('Failed to load scoped patient records');
+    let patients = await res.json();
+
+    // Client-side risk filter for Admin
+    if (role === 'admin' && state.registryAdminRisk && state.registryAdminRisk !== 'all') {
+      patients = patients.filter(p => (p.latest_risk || '').toLowerCase() === state.registryAdminRisk.toLowerCase());
+    }
+
+    // Update boundary display
+    if (boundaryText && countPill) {
+      if (role === 'patient') {
+        const memName = getRegistryActiveMemberName();
+        boundaryText.innerHTML = `${escapeHtml(memName)} <span style="font-size: 11px; color: #1d4ed8; background: #eff6ff; padding: 2px 8px; border-radius: 6px; font-weight: 700; margin-left: 6px;">🔒 Confidential Record</span>`;
+        if (boundaryIcon) boundaryIcon.innerText = '🔒';
+        countPill.innerText = `${patients.length} Patient Record(s)`;
+      } else if (role === 'asha') {
+        if (state.registryTokenId) {
+          const ptName = (patients && patients.length > 0 && patients[0].name) ? ` (${escapeHtml(patients[0].name)})` : '';
+          boundaryText.innerHTML = `Token: <strong style="color: #0f766e; font-family: monospace;">${escapeHtml(state.registryTokenId)}</strong>${ptName} <button type="button" class="btn-secondary" style="padding: 2px 8px; font-size: 11px; margin-left: 8px; border-radius: 4px;" onclick="clearRegistryTokenFilter()">🔒 Change / Lock Token</button>`;
+          if (boundaryIcon) boundaryIcon.innerText = '🎟️';
+          countPill.innerText = `${patients.length} Token Record`;
+        } else {
+          boundaryText.innerHTML = `🔒 Patient Registry Locked <span style="font-size: 11.5px; color: var(--text-muted); font-weight: normal; margin-left: 6px;">(Select or enter a Token Number to view records)</span>`;
+          if (boundaryIcon) boundaryIcon.innerText = '🔒';
+          countPill.innerText = `0 Records Unlocked`;
+        }
+      } else if (role === 'admin') {
+        boundaryText.innerText = `Universal State Registry (${patients.length} Total Patients Across Network)`;
+        if (boundaryIcon) boundaryIcon.innerText = '🛡️';
+        countPill.innerText = `${patients.length} Total Patient(s)`;
+      }
+    }
 
     if (!patients || patients.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 24px;">No registered patients found. Conduct triage to add records.</td></tr>';
+      if (role === 'asha' && !state.registryTokenId) {
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="8" style="text-align: center; padding: 36px 16px;">
+              <div style="max-width: 520px; margin: 0 auto; background: #f0fdfa; border: 1.5px dashed #0d9488; border-radius: 12px; padding: 24px 20px;">
+                <div style="font-size: 32px; margin-bottom: 8px;">🎟️ 🔒</div>
+                <h4 style="font-size: 15px; color: #0f766e; margin-bottom: 6px; font-weight: 700;">Patient Registry Locked (Per-Token Data Isolation)</h4>
+                <p style="font-size: 12.5px; color: #134e4a; margin-bottom: 14px; line-height: 1.5;">
+                  To protect rural patient data confidentiality, registry records are strictly accessible by Patient Token Number. No patient can view or access other patients' records.
+                </p>
+                <p style="font-size: 12px; color: #0f766e; font-weight: 700;">
+                  👉 Enter a Token Number above or select from Quick Pick Tokens to unlock this patient's confidential health records.
+                </p>
+              </div>
+            </td>
+          </tr>
+        `;
+        return;
+      }
+
+      tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 24px;">No records found within current privacy scope.</td></tr>';
+      if (emptyCard) {
+        emptyCard.style.display = 'block';
+        if (emptySubtext) {
+          if (role === 'patient') {
+            emptySubtext.innerText = `No consultations recorded for ${getRegistryActiveMemberName()} yet. Start an AI Triage session to create private records for this profile.`;
+          } else if (role === 'asha') {
+            emptySubtext.innerText = state.registryTokenId 
+              ? `No consultations recorded for Token ${state.registryTokenId} yet. Start an AI Triage session to record their visit.`
+              : 'Please enter or select a valid Token Number.';
+          } else {
+            emptySubtext.innerText = 'No patients matched your universal search criteria.';
+          }
+        }
+      }
       return;
     }
 
+    // Render Patients Table Rows
     tbody.innerHTML = patients.map(p => {
-      const riskClass = (p.latest_risk || '').toLowerCase();
+      const riskClass = (p.latest_risk || 'Low').toLowerCase();
       const riskBadgeStyle = riskClass === 'high' 
-        ? 'background: var(--risk-high-bg); color: var(--risk-high); border: 1px solid var(--risk-high-border);'
+        ? 'background: #fef2f2; color: #dc2626; border: 1px solid #fecdd3;'
         : riskClass === 'medium'
-        ? 'background: var(--risk-medium-bg); color: var(--risk-medium); border: 1px solid var(--risk-medium-border);'
-        : 'background: var(--risk-low-bg); color: var(--risk-low); border: 1px solid var(--risk-low-border);';
+        ? 'background: #fffbeb; color: #d97706; border: 1px solid #fde68a;'
+        : 'background: #ecfdf5; color: #059669; border: 1px solid #a7f3d0;';
+
+      let relationTag = '';
+      if (p.relation) {
+        const isSelf = p.relation.toLowerCase() === 'self';
+        relationTag = `<span class="relation-pill-badge ${isSelf ? 'self' : 'family'}">${isSelf ? '👤 Self' : '👨‍👩‍👧 ' + escapeHtml(p.relation)}</span>`;
+      } else if (p.is_asha_token || p.token_id) {
+        relationTag = `<span class="relation-pill-badge token">🎟️ Token</span>`;
+      }
+
+      const patientIdDisplay = p.token_id || p.patient_id || 'ID-Auto';
 
       return `
         <tr>
-          <td><strong style="color: var(--primary);">${p.patient_id}</strong></td>
-          <td><strong>${escapeHtml(p.name)}</strong></td>
+          <td><strong style="font-family: monospace; color: var(--primary); font-size: 13px;">${escapeHtml(patientIdDisplay)}</strong></td>
+          <td>
+            <strong>${escapeHtml(p.name)}</strong>
+            ${relationTag}
+          </td>
           <td>${escapeHtml(p.village || 'N/A')}</td>
-          <td>${p.age || '-'} / ${p.gender || '-'}</td>
+          <td>${p.age ? p.age + ' yrs' : '-'} / ${escapeHtml(p.gender || '-')}</td>
           <td><span style="font-weight: 700; background: var(--surface-alt); padding: 2px 8px; border-radius: 10px;">${p.visit_count || 1}</span></td>
           <td>
             <span style="font-size: 11px; font-weight: 800; padding: 3px 8px; border-radius: var(--radius-sm); ${riskBadgeStyle}">
-              ${p.latest_risk || 'N/A'}
+              ${escapeHtml(p.latest_risk || 'Low')}
             </span>
           </td>
-          <td>${escapeHtml(p.latest_condition || 'N/A')}</td>
+          <td>${escapeHtml(p.latest_condition || 'Active Profile')}</td>
           <td>
-            <button class="btn-secondary" style="padding: 4px 10px; font-size: 12px;" onclick="openPatientTimeline('${p.patient_id}', '${escapeHtml(p.name)}')">
-              📜 Timeline
-            </button>
+            <div style="display: flex; gap: 6px; align-items: center;">
+              <button type="button" class="btn-secondary" style="padding: 4px 8px; font-size: 11.5px; white-space: nowrap;" onclick="openPatientTimeline('${escapeHtml(patientIdDisplay)}', '${escapeHtml(p.name)}')">
+                📜 Timeline
+              </button>
+              <button type="button" class="btn-primary" style="padding: 4px 8px; font-size: 11.5px; white-space: nowrap;" onclick="startTriageForPatient('${escapeHtml(patientIdDisplay)}', '${escapeHtml(p.name)}', '${escapeHtml(p.village || '')}', ${p.age || 'null'}, '${escapeHtml(p.gender || '')}')">
+                🩺 Triage
+              </button>
+            </div>
           </td>
         </tr>
       `;
@@ -1478,6 +1680,165 @@ async function loadPatientRegistry() {
   } catch (err) {
     tbody.innerHTML = `<tr><td colspan="8" style="text-align: center; color: var(--risk-high); padding: 24px;">Error: ${err.message}</td></tr>`;
   }
+}
+
+function renderRegistryFamilyPills() {
+  const container = document.getElementById('registry-family-pills');
+  if (!container) return;
+
+  const currentId = state.registryFamilyMemberId || 'SELF';
+
+  let pillsHtml = `
+    <div class="member-chip ${currentId.toUpperCase() === 'SELF' ? 'active' : ''}" onclick="switchRegistryFamilyMember('SELF')">
+      <span>👤</span>
+      <span>Myself</span>
+      <span class="chip-relation">(Self)</span>
+    </div>
+  `;
+
+  if (state.familyMembers && state.familyMembers.length > 0) {
+    state.familyMembers.forEach(m => {
+      if (m.relation === 'Self') return;
+      let icon = '👧';
+      if (m.relation === 'Spouse') icon = '❤️';
+      else if (m.relation === 'Parent') icon = '👵';
+
+      const isAct = currentId === m.member_id;
+      pillsHtml += `
+        <div class="member-chip ${isAct ? 'active' : ''}" onclick="switchRegistryFamilyMember('${m.member_id}')">
+          <span>${icon}</span>
+          <span>${escapeHtml(m.name)}</span>
+          <span class="chip-relation">(${escapeHtml(m.relation)})</span>
+        </div>
+      `;
+    });
+  }
+
+  container.innerHTML = pillsHtml;
+}
+
+function switchRegistryFamilyMember(memberId) {
+  state.registryFamilyMemberId = memberId;
+  renderRegistryFamilyPills();
+  loadPatientRegistry();
+}
+
+function getRegistryActiveMemberName() {
+  if (!state.registryFamilyMemberId || state.registryFamilyMemberId.toUpperCase() === 'SELF') {
+    return 'Myself (Self)';
+  }
+  const mem = (state.familyMembers || []).find(m => m.member_id === state.registryFamilyMemberId);
+  return mem ? `${mem.name} (${mem.relation})` : state.registryFamilyMemberId;
+}
+
+function filterRegistryByToken() {
+  const inputEl = document.getElementById('registry-token-input');
+  const val = inputEl ? inputEl.value.trim() : '';
+  if (!val) {
+    alert('Please enter a Token Number to filter (e.g. TK-RAM-84920).');
+    return;
+  }
+  state.registryTokenId = val;
+  loadPatientRegistry();
+}
+
+function clearRegistryTokenFilter() {
+  const inputEl = document.getElementById('registry-token-input');
+  if (inputEl) inputEl.value = '';
+  state.registryTokenId = null;
+  loadPatientRegistry();
+}
+
+function renderRegistryQuickTokens() {
+  const container = document.getElementById('registry-quick-tokens');
+  if (!container) return;
+
+  if (!state.ashaTokens || state.ashaTokens.length === 0) {
+    container.innerHTML = '<span style="font-size: 11px; color: var(--text-muted); font-weight: 600;">Quick Pick Token:</span> <span style="font-size: 11px; color: var(--text-muted);">No tokens issued yet.</span>';
+    return;
+  }
+
+  const chips = state.ashaTokens.slice(0, 6).map(t => {
+    const isAct = state.registryTokenId === t.token_id;
+    return `
+      <span class="token-chip-pill ${isAct ? 'active' : ''}" onclick="selectRegistryToken('${t.token_id}')" title="Filter for ${escapeHtml(t.patient_name)}" style="cursor: pointer; padding: 4px 10px; border-radius: 9999px; font-size: 12px; font-weight: 700; ${isAct ? 'background: #0f766e; color: #fff;' : 'background: #e6fffa; color: #0f766e; border: 1px solid #99f6e4;'}">
+        🎟️ ${escapeHtml(t.token_id)} • ${escapeHtml(t.patient_name)}
+      </span>
+    `;
+  }).join('');
+
+  container.innerHTML = '<span style="font-size: 11px; color: var(--text-muted); font-weight: 700;">Select Patient Token:</span> ' + chips;
+}
+
+function selectRegistryToken(tokenId) {
+  state.registryTokenId = tokenId;
+  const inputEl = document.getElementById('registry-token-input');
+  if (inputEl) inputEl.value = tokenId;
+  loadPatientRegistry();
+}
+
+let adminRegDebounce = null;
+function handleRegistryAdminSearch(val) {
+  state.registryAdminSearch = val.trim();
+  clearTimeout(adminRegDebounce);
+  adminRegDebounce = setTimeout(() => {
+    loadPatientRegistry();
+  }, 250);
+}
+
+function handleRegistryAdminRiskFilter(val) {
+  state.registryAdminRisk = val;
+  loadPatientRegistry();
+}
+
+function startNewTriageForCurrentScope() {
+  switchMainTab('triage');
+  const role = state.currentUser ? state.currentUser.role : state.currentRole;
+  if (role === 'patient') {
+    if (state.registryFamilyMemberId && state.registryFamilyMemberId !== 'ALL') {
+      selectFamilyMember(state.registryFamilyMemberId);
+    }
+  } else if (role === 'asha') {
+    if (state.registryTokenId) {
+      lookupAndLoadAshaToken(state.registryTokenId, true);
+    }
+  }
+}
+
+function startTriageForPatient(patientId, name, village, age, gender) {
+  switchMainTab('triage');
+  const role = state.currentUser ? state.currentUser.role : state.currentRole;
+
+  if (role === 'asha') {
+    // If it's a token, lookup and load it directly
+    if (patientId && patientId.startsWith('TK-')) {
+      lookupAndLoadAshaToken(patientId, true);
+      return;
+    }
+  }
+
+  if (role === 'patient') {
+    // If it matches a family member, select that member
+    const mem = (state.familyMembers || []).find(m => m.member_id === patientId || m.name === name);
+    if (mem) {
+      selectFamilyMember(mem.member_id);
+      return;
+    }
+  }
+
+  // Direct fill
+  const nameEl = document.getElementById('patient-name');
+  const villageEl = document.getElementById('patient-village');
+  const ageEl = document.getElementById('patient-age');
+  const genderEl = document.getElementById('patient-gender');
+
+  if (nameEl) nameEl.value = name || '';
+  if (villageEl) villageEl.value = village || '';
+  if (ageEl && age) ageEl.value = age;
+  if (genderEl && gender) genderEl.value = gender;
+  state.activePatientId = patientId;
+  const idDisplay = document.getElementById('patient-id-display');
+  if (idDisplay) idDisplay.innerText = `ID: ${patientId}`;
 }
 
 function filterPatientTable(query) {
@@ -1500,7 +1861,18 @@ async function openPatientTimeline(patientId, patientName) {
   if (modal) modal.classList.add('active');
 
   try {
-    const res = await fetch(`/api/patients/${patientId}/timeline`);
+    const role = state.currentUser ? state.currentUser.role : state.currentRole;
+    const uid = state.currentUser ? state.currentUser.user_id : '';
+    const fid = state.registryFamilyMemberId || '';
+    const tid = state.registryTokenId || (patientId && patientId.startsWith('TK-') ? patientId : '');
+
+    const q = new URLSearchParams();
+    if (role) q.set('role', role);
+    if (uid) q.set('user_id', uid);
+    if (fid) q.set('family_member_id', fid);
+    if (tid) q.set('token_id', tid);
+
+    const res = await fetch(`/api/patients/${encodeURIComponent(patientId)}/timeline?${q.toString()}`);
     if (!res.ok) throw new Error('Could not retrieve timeline');
     const data = await res.json();
 
@@ -1922,77 +2294,159 @@ async function completeConsultationDialog() {
 }
 
 // ==========================================================================
-// Authentication & Role Management Controller
+// Authentication, Login Gateway & Multi-Role Portal Management
 // ==========================================================================
-let currentAuthTab = 'asha';
 
-function openAuthModal() {
-  const modal = document.getElementById('auth-modal');
-  if (modal) modal.style.display = 'flex';
+function initAuthGate() {
+  const savedUser = sessionStorage.getItem('gramcare_user');
+  const savedToken = sessionStorage.getItem('gramcare_token');
+
+  if (savedUser) {
+    try {
+      const user = JSON.parse(savedUser);
+      hideSplashLogoGate(true);
+      onUserAuthenticated(user, savedToken || 'SAVED-SESSION');
+      return;
+    } catch (e) {
+      console.warn('Error reading saved session:', e);
+    }
+  }
+
+  // Not authenticated: Show floating GramCare AI logo window first
+  showSplashLogoGate();
 }
 
-function closeAuthModal() {
-  const modal = document.getElementById('auth-modal');
-  if (modal) modal.style.display = 'none';
-}
-
-function switchAuthTab(tab) {
-  currentAuthTab = tab;
-  document.querySelectorAll('.auth-tab-btn').forEach(btn => btn.classList.remove('active'));
-  const activeBtn = document.getElementById(`tab-login-${tab}`);
-  if (activeBtn) activeBtn.classList.add('active');
-
-  const nameGroup = document.getElementById('auth-fullname-group');
-  const vilGroup = document.getElementById('auth-village-group');
-  const userLabel = document.getElementById('lbl-auth-username');
-  const userInput = document.getElementById('auth-username');
-  const submitBtn = document.getElementById('btn-auth-submit');
-
-  if (tab === 'register') {
-    if (nameGroup) nameGroup.style.display = 'block';
-    if (vilGroup) vilGroup.style.display = 'block';
-    if (userLabel) userLabel.innerText = 'Mobile Number or Username *';
-    if (userInput) userInput.placeholder = 'e.g. 9812345678 or ramesh';
-    if (submitBtn) submitBtn.innerText = 'Create Secure Account';
-  } else if (tab === 'asha') {
-    if (nameGroup) nameGroup.style.display = 'none';
-    if (vilGroup) vilGroup.style.display = 'none';
-    if (userLabel) userLabel.innerText = 'ASHA Worker ID / Phone / Email *';
-    if (userInput) userInput.placeholder = 'e.g. asha@gramcare.gov.in';
-    if (submitBtn) submitBtn.innerText = 'Sign In as ASHA Worker';
+function showSplashLogoGate() {
+  _loginRevealedFromLogo = false;
+  const splash = document.getElementById('splash-logo-gate');
+  const gateway = document.getElementById('login-gateway-view');
+  const portal = document.getElementById('app-portal-view');
+  if (portal) portal.style.display = 'none';
+  if (gateway) {
+    gateway.style.display = 'none';
+    gateway.classList.remove('gateway-entering');
+  }
+  if (splash) {
+    splash.style.display = 'flex';
+    splash.classList.remove('revealed');
   } else {
-    if (nameGroup) nameGroup.style.display = 'none';
-    if (vilGroup) vilGroup.style.display = 'none';
-    if (userLabel) userLabel.innerText = 'Patient Mobile / Email *';
-    if (userInput) userInput.placeholder = 'e.g. patient@gramcare.in or 9812345678';
-    if (submitBtn) submitBtn.innerText = 'Sign In to Patient Vault';
+    showLoginGateway();
   }
 }
 
-async function demoLoginAsha() {
-  const usernameInput = document.getElementById('auth-username');
-  const passwordInput = document.getElementById('auth-password');
-  if (usernameInput) usernameInput.value = 'asha@gramcare.gov.in';
-  if (passwordInput) passwordInput.value = 'asha123';
-  await executeLogin('asha@gramcare.gov.in', 'asha123');
+function hideSplashLogoGate(immediate = false) {
+  const splash = document.getElementById('splash-logo-gate');
+  if (!splash) return;
+  if (immediate) {
+    splash.classList.add('revealed');
+    splash.style.display = 'none';
+    return;
+  }
+  splash.classList.add('revealed');
+  setTimeout(() => {
+    if (splash.classList.contains('revealed')) {
+      splash.style.display = 'none';
+    }
+  }, 450);
 }
 
-async function demoLoginPatient() {
-  const usernameInput = document.getElementById('auth-username');
-  const passwordInput = document.getElementById('auth-password');
-  if (usernameInput) usernameInput.value = 'patient@gramcare.in';
-  if (passwordInput) passwordInput.value = 'patient123';
-  await executeLogin('patient@gramcare.in', 'patient123');
+let _loginRevealedFromLogo = false;
+function revealLoginFromLogo() {
+  if (_loginRevealedFromLogo) return;
+  _loginRevealedFromLogo = true;
+  hideSplashLogoGate(false);
+  showLoginGateway(true);
 }
 
-async function handleAuthSubmit(event) {
+function showLoginGateway(animate = false) {
+  const gateway = document.getElementById('login-gateway-view');
+  const portal = document.getElementById('app-portal-view');
+  if (gateway) {
+    gateway.style.display = 'flex';
+    if (animate) {
+      gateway.classList.remove('gateway-entering');
+      void gateway.offsetWidth;
+      gateway.classList.add('gateway-entering');
+    }
+  }
+  if (portal) portal.style.display = 'none';
+  selectGatewayRole('patient');
+}
+
+function hideLoginGateway() {
+  hideSplashLogoGate(true);
+  const gateway = document.getElementById('login-gateway-view');
+  const portal = document.getElementById('app-portal-view');
+  if (gateway) gateway.style.display = 'none';
+  if (portal) portal.style.display = 'block';
+}
+
+function selectGatewayRole(role) {
+  state.currentGatewayRole = role;
+  document.querySelectorAll('.role-card-item').forEach(card => card.classList.remove('selected'));
+  const activeCard = document.getElementById(`card-role-${role}`);
+  if (activeCard) activeCard.classList.add('selected');
+
+  const userLbl = document.getElementById('gateway-user-lbl');
+  const userInput = document.getElementById('gateway-username');
+  const submitBtn = document.getElementById('gateway-submit-btn');
+
+  if (role === 'patient') {
+    if (userLbl) userLbl.innerText = 'Mobile Number or Email *';
+    if (userInput) userInput.placeholder = 'e.g. 9812345678 or patient@gramcare.in';
+    if (submitBtn) submitBtn.innerText = 'Sign In to Patient & Family Vault';
+  } else if (role === 'asha') {
+    if (userLbl) userLbl.innerText = 'ASHA Worker ID / Phone / Email *';
+    if (userInput) userInput.placeholder = 'e.g. asha@gramcare.gov.in or 9876543210';
+    if (submitBtn) submitBtn.innerText = 'Sign In to ASHA Field Kiosk';
+  } else if (role === 'admin') {
+    if (userLbl) userLbl.innerText = 'Administrator Username / Email *';
+    if (userInput) userInput.placeholder = 'e.g. admin@gramcare.gov.in';
+    if (submitBtn) submitBtn.innerText = 'Sign In to Master Admin Portal';
+  }
+}
+
+function quickLoginRole(role) {
+  if (role === 'patient') {
+    executeLogin('patient@gramcare.in', 'patient123');
+  } else if (role === 'asha') {
+    executeLogin('asha@gramcare.gov.in', 'asha123');
+  } else if (role === 'admin') {
+    executeLogin('admin@gramcare.gov.in', 'admin123');
+  }
+}
+
+let gatewayFormMode = 'signin'; // 'signin' or 'register'
+
+function switchGatewayFormTab(mode) {
+  gatewayFormMode = mode;
+  document.querySelectorAll('.gateway-tab-btn').forEach(b => b.classList.remove('active'));
+  const btn = document.getElementById(`btn-gateway-${mode}`);
+  if (btn) btn.classList.add('active');
+
+  const fullnameGroup = document.getElementById('gateway-fullname-group');
+  const villageGroup = document.getElementById('gateway-village-group');
+  const submitBtn = document.getElementById('gateway-submit-btn');
+
+  if (mode === 'register') {
+    if (fullnameGroup) fullnameGroup.style.display = 'block';
+    if (villageGroup) villageGroup.style.display = 'block';
+    if (submitBtn) submitBtn.innerText = 'Create New Patient Account';
+  } else {
+    if (fullnameGroup) fullnameGroup.style.display = 'none';
+    if (villageGroup) villageGroup.style.display = 'none';
+    selectGatewayRole(state.currentGatewayRole || 'patient');
+  }
+}
+
+async function handleGatewaySubmit(event) {
   event.preventDefault();
-  const username = document.getElementById('auth-username').value.trim();
-  const password = document.getElementById('auth-password').value;
+  const username = document.getElementById('gateway-username').value.trim();
+  const password = document.getElementById('gateway-password').value;
 
-  if (currentAuthTab === 'register') {
-    const fullName = document.getElementById('auth-fullname').value.trim();
-    const village = document.getElementById('auth-village').value.trim();
+  if (gatewayFormMode === 'register') {
+    const fullName = document.getElementById('gateway-fullname').value.trim();
+    const village = document.getElementById('gateway-village').value.trim();
     try {
       const res = await fetch('/api/auth/register', {
         method: 'POST',
@@ -2025,9 +2479,8 @@ async function executeLogin(username, password) {
       body: JSON.stringify({ username, password })
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || 'Login failed');
+    if (!res.ok) throw new Error(data.detail || 'Invalid username or password');
     onUserAuthenticated(data.user, data.session_token);
-    closeAuthModal();
   } catch (err) {
     alert(`Authentication Error: ${err.message}`);
   }
@@ -2059,8 +2512,6 @@ async function triggerGoogleLogin() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || 'Google sign-in failed');
     onUserAuthenticated(data.user, data.session_token);
-    closeAuthModal();
-    alert(`✅ Successfully signed in with Google as ${data.user.full_name}!\nFamily & Health Vault is now accessible.`);
   } catch (err) {
     alert(`Google Sign-In Error: ${err.message}`);
   }
@@ -2069,25 +2520,45 @@ async function triggerGoogleLogin() {
 function onUserAuthenticated(user, sessionToken) {
   state.currentUser = user;
   state.sessionToken = sessionToken;
+
+  sessionStorage.setItem('gramcare_user', JSON.stringify(user));
+  if (sessionToken) sessionStorage.setItem('gramcare_token', sessionToken);
+
+  hideLoginGateway();
   updateAuthBadge();
 
-  if (user.role === 'asha') {
+  const adminNavBtn = document.getElementById('tab-btn-admin');
+
+  if (user.role === 'admin') {
+    if (adminNavBtn) adminNavBtn.style.display = 'inline-flex';
+    toggleRoleMode('admin');
+    switchMainTab('admin');
+    loadAdminDashboard();
+  } else if (user.role === 'asha') {
+    if (adminNavBtn) adminNavBtn.style.display = 'none';
     toggleRoleMode('asha');
+    switchMainTab('triage');
+    loadAshaTokens();
   } else {
+    // User / Patient
+    if (adminNavBtn) adminNavBtn.style.display = 'none';
     toggleRoleMode('patient');
+    switchMainTab('triage');
     loadFamilyMembers(user.user_id);
   }
 }
 
 function handleLogout() {
-  if (confirm('Are you sure you want to sign out? Data privacy protection will remain active.')) {
+  if (confirm('Are you sure you want to sign out? Your records will remain securely protected.')) {
+    sessionStorage.removeItem('gramcare_user');
+    sessionStorage.removeItem('gramcare_token');
     state.currentUser = null;
     state.sessionToken = null;
     state.activeFamilyMember = null;
     state.familyMembers = [];
+    state.activeTokenId = null;
     updateAuthBadge();
-    toggleRoleMode('asha');
-    alert('You have logged out.');
+    showLoginGateway();
   }
 }
 
@@ -2098,26 +2569,164 @@ function updateAuthBadge() {
 
   if (state.currentUser) {
     if (badgeName) badgeName.innerText = state.currentUser.full_name;
-    if (badgeIcon) badgeIcon.innerText = state.currentUser.role === 'asha' ? '👩‍⚕️' : '👤';
+    if (badgeIcon) {
+      if (state.currentUser.role === 'admin') badgeIcon.innerText = '🛡️';
+      else if (state.currentUser.role === 'asha') badgeIcon.innerText = '👩‍⚕️';
+      else badgeIcon.innerText = '👤';
+    }
     if (logoutBtn) logoutBtn.style.display = 'inline-flex';
   } else {
-    if (badgeName) badgeName.innerText = 'Login / Sign In';
+    if (badgeName) badgeName.innerText = 'Login Gateway';
     if (badgeIcon) badgeIcon.innerText = '🔐';
     if (logoutBtn) logoutBtn.style.display = 'none';
   }
 }
 
+// Modal legacy close
+function closeAuthModal() {
+  const modal = document.getElementById('auth-modal');
+  if (modal) modal.style.display = 'none';
+}
+
+function openAuthModal() {
+  // Clicking badge allows switching user
+  if (confirm('Do you want to switch accounts or sign out?')) {
+    handleLogout();
+  }
+}
+
 // ==========================================================================
-// ASHA Worker Patient Intake Token Controller
+// ASHA Worker Patient Intake & Token Center (Option 1: Enter Token, Option 2: Generate Token)
 // ==========================================================================
 
-async function generateAshaTokenForActivePatient() {
+function switchTokenMode(mode) {
+  const btnEnter = document.getElementById('btn-token-mode-enter');
+  const btnGen = document.getElementById('btn-token-mode-generate');
+  const panelEnter = document.getElementById('panel-token-enter');
+  const panelGen = document.getElementById('panel-token-generate');
+
+  if (mode === 'enter') {
+    if (btnEnter) btnEnter.classList.add('active');
+    if (btnGen) btnGen.classList.remove('active');
+    if (panelEnter) panelEnter.style.display = 'block';
+    if (panelGen) panelGen.style.display = 'none';
+  } else {
+    if (btnGen) btnGen.classList.add('active');
+    if (btnEnter) btnEnter.classList.remove('active');
+    if (panelEnter) panelEnter.style.display = 'none';
+    if (panelGen) panelGen.style.display = 'block';
+  }
+}
+
+async function lookupAndLoadAshaToken(overrideTokenId, silent = false) {
+  const inputEl = document.getElementById('input-enter-token');
+  const tokenId = (overrideTokenId || (inputEl ? inputEl.value : '')).trim();
+
+  if (!tokenId) {
+    if (!silent) alert('Please enter a Token Number to lookup (e.g. TK-RAM-84920).');
+    return;
+  }
+
+  try {
+    const res = await fetch(`/api/auth/tokens/${encodeURIComponent(tokenId)}`);
+    if (!res.ok) {
+      throw new Error(`Token '${tokenId}' not found in registry. If this is a new patient, please use Option 2: Generate Token Number.`);
+    }
+
+    const data = await res.json();
+    const token = data.token;
+    state.activeTokenId = token.token_id;
+
+    // Update active token banner
+    setText('current-token-code', token.token_id);
+    const tagEl = document.getElementById('active-token-patient-tag');
+    if (tagEl) {
+      tagEl.innerText = `(${token.patient_name || 'Patient'} - ${token.village || 'Village'})`;
+    }
+
+    // Auto-fill triage intake form with this returning patient's details
+    const nameInput = document.getElementById('patient-name');
+    const phoneInput = document.getElementById('patient-phone');
+    const villageInput = document.getElementById('patient-village');
+    const ageInput = document.getElementById('patient-age');
+    const genderInput = document.getElementById('patient-gender');
+
+    if (nameInput) nameInput.value = token.patient_name || '';
+    if (phoneInput) phoneInput.value = token.phone || '';
+    if (villageInput) villageInput.value = token.village || '';
+    if (ageInput && token.age) ageInput.value = token.age;
+    if (genderInput && token.gender) genderInput.value = token.gender;
+
+    // Render Past Visit Consultations for this Token
+    renderTokenHistoryPreview(data.records || []);
+
+    if (!silent) {
+      alert(`✓ Returning Patient Verified!\n\nPatient: ${token.patient_name}\nToken: ${token.token_id}\nVillage: ${token.village || 'N/A'}\nPrevious Consultations: ${(data.records || []).length}\n\nPatient details loaded. You can now conduct voice triage.`);
+    }
+  } catch (err) {
+    if (!silent) alert(err.message);
+  }
+}
+
+function renderTokenHistoryPreview(records) {
+  const container = document.getElementById('token-history-preview');
+  const list = document.getElementById('token-past-visits-list');
+  const countEl = document.getElementById('token-past-visits-count');
+
+  if (!container || !list) return;
+
+  if (!records || records.length === 0) {
+    container.style.display = 'block';
+    if (countEl) countEl.innerText = '0 previous visits';
+    list.innerHTML = '<div style="font-size: 11.5px; color: var(--text-muted); padding: 6px 0;">No previous consultations recorded for this token yet. First visit will be recorded upon triage completion.</div>';
+    return;
+  }
+
+  container.style.display = 'block';
+  if (countEl) countEl.innerText = `${records.length} previous visit(s)`;
+
+  list.innerHTML = records.map(r => {
+    let riskColor = '#059669';
+    let riskBg = '#ecfdf5';
+    if (r.risk_level === 'High') { riskColor = '#dc2626'; riskBg = '#fef2f2'; }
+    else if (r.risk_level === 'Medium') { riskColor = '#d97706'; riskBg = '#fffbeb'; }
+
+    const dateStr = r.created_at ? r.created_at.slice(0, 16).replace('T', ' ') : 'Past visit';
+    return `
+      <div class="past-visit-item">
+        <div>
+          <strong>${escapeHtml(r.condition || 'Consultation')}</strong>
+          <span style="margin-left: 6px; font-size: 11px; color: var(--text-muted);">(${escapeHtml(dateStr)})</span>
+          <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">
+            Symptoms: ${escapeHtml((r.symptoms || '').slice(0, 45))}...
+          </div>
+        </div>
+        <span style="font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 4px; background: ${riskBg}; color: ${riskColor};">
+          ${escapeHtml(r.risk_level)}
+        </span>
+      </div>
+    `;
+  }).join('');
+}
+
+async function generateNewTokenForAsha() {
   const ashaId = state.currentUser && state.currentUser.role === 'asha' ? state.currentUser.user_id : 'ASHA-782';
-  const name = document.getElementById('patient-name')?.value.trim() || 'Village Patient';
-  const phone = document.getElementById('patient-phone')?.value.trim() || null;
-  const village = document.getElementById('patient-village')?.value.trim() || 'Rampur';
-  const age = document.getElementById('patient-age')?.value ? parseInt(document.getElementById('patient-age').value) : null;
-  const gender = document.getElementById('patient-gender')?.value || 'Female';
+  const name = document.getElementById('new-tok-name')?.value.trim();
+  const phone = document.getElementById('new-tok-phone')?.value.trim() || null;
+  const village = document.getElementById('new-tok-village')?.value.trim();
+  const age = document.getElementById('new-tok-age')?.value ? parseInt(document.getElementById('new-tok-age').value) : null;
+  const gender = document.getElementById('new-tok-gender')?.value || 'Female';
+
+  if (!name) {
+    alert('Please enter the patient full name to generate a token.');
+    document.getElementById('new-tok-name')?.focus();
+    return;
+  }
+  if (!village) {
+    alert('Please enter the village name to generate a token.');
+    document.getElementById('new-tok-village')?.focus();
+    return;
+  }
 
   try {
     const res = await fetch('/api/auth/asha/generate-token', {
@@ -2135,10 +2744,39 @@ async function generateAshaTokenForActivePatient() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || 'Token generation failed');
 
-    state.activeTokenId = data.token.token_id;
-    setText('current-token-code', data.token.token_id);
-    alert(`🎟️ New Patient Intake Token Issued!\n\nToken ID: ${data.token.token_id}\nPatient: ${data.token.patient_name} (${data.token.village})\n\nThis token will tag this consultation separately for community records.`);
-    loadAshaTokens();
+    const newToken = data.token;
+    state.activeTokenId = newToken.token_id;
+
+    // Update active token banner
+    setText('current-token-code', newToken.token_id);
+    const tagEl = document.getElementById('active-token-patient-tag');
+    if (tagEl) {
+      tagEl.innerText = `(${newToken.patient_name} - ${newToken.village})`;
+    }
+
+    // Auto-fill triage form with new patient
+    const nameInput = document.getElementById('patient-name');
+    const phoneInput = document.getElementById('patient-phone');
+    const villageInput = document.getElementById('patient-village');
+    const ageInput = document.getElementById('patient-age');
+    const genderInput = document.getElementById('patient-gender');
+
+    if (nameInput) nameInput.value = newToken.patient_name || '';
+    if (phoneInput) phoneInput.value = newToken.phone || '';
+    if (villageInput) villageInput.value = newToken.village || '';
+    if (ageInput && newToken.age) ageInput.value = newToken.age;
+    if (genderInput && newToken.gender) genderInput.value = newToken.gender;
+
+    // Reset input enter field with newly created token
+    const inputEnter = document.getElementById('input-enter-token');
+    if (inputEnter) inputEnter.value = newToken.token_id;
+
+    alert(`🎟️ New Patient Intake Token Generated Successfully!\n\nToken ID: ${newToken.token_id}\nPatient: ${newToken.patient_name} (${newToken.village})\n\nThis token will maintain this patient's records completely isolated.`);
+
+    // Switch to 'enter' view to show active token & clean history
+    switchTokenMode('enter');
+    renderTokenHistoryPreview([]);
+    await loadAshaTokens();
   } catch (err) {
     alert(`Could not generate token: ${err.message}`);
   }
@@ -2153,22 +2791,46 @@ async function loadAshaTokens() {
     state.ashaTokens = data.tokens || [];
     setText('asha-token-count', state.ashaTokens.length);
 
+    renderRecentTokenChips();
+
     if (state.ashaTokens.length > 0 && !state.activeTokenId) {
-      state.activeTokenId = state.ashaTokens[0].token_id;
-      setText('current-token-code', state.activeTokenId);
+      const first = state.ashaTokens[0];
+      state.activeTokenId = first.token_id;
+      setText('current-token-code', first.token_id);
+      const tagEl = document.getElementById('active-token-patient-tag');
+      if (tagEl) tagEl.innerText = `(${first.patient_name} - ${first.village || ''})`;
+      const inputEnter = document.getElementById('input-enter-token');
+      if (inputEnter) inputEnter.value = first.token_id;
     }
   } catch (e) {
     console.warn('Could not load ASHA tokens:', e);
   }
 }
 
-function openAshaTokenListModal() {
+function renderRecentTokenChips() {
+  const container = document.getElementById('recent-tokens-chips');
+  if (!container) return;
+
+  if (!state.ashaTokens || state.ashaTokens.length === 0) {
+    container.innerHTML = '<span style="font-size: 11px; color: var(--text-muted);">No tokens yet.</span>';
+    return;
+  }
+
+  const recent = state.ashaTokens.slice(0, 4);
+  container.innerHTML = '<span style="font-size: 11px; color: var(--text-muted);">Quick Pick:</span>' + recent.map(t => `
+    <span class="token-chip-pill" onclick="lookupAndLoadAshaToken('${t.token_id}')" title="Load ${escapeHtml(t.patient_name)}">
+      ${escapeHtml(t.token_id)} • ${escapeHtml(t.patient_name.split(' ')[0])}
+    </span>
+  `).join('');
+}
+
+function openAshaTokensModal() {
   const modal = document.getElementById('asha-tokens-modal');
   const container = document.getElementById('asha-tokens-table-container');
   if (!modal || !container) return;
 
   if (!state.ashaTokens || state.ashaTokens.length === 0) {
-    container.innerHTML = '<div style="text-align: center; color: var(--text-muted); padding: 24px;">No patient tokens issued yet. Click "Generate Token ID" to issue a community token.</div>';
+    container.innerHTML = '<div style="text-align: center; color: var(--text-muted); padding: 24px;">No patient tokens issued yet. Use Option 2 to issue a community token.</div>';
   } else {
     container.innerHTML = `
       <table class="tokens-table">
@@ -2189,7 +2851,7 @@ function openAshaTokenListModal() {
               <td>${escapeHtml(t.village || '--')}</td>
               <td>${t.created_at ? t.created_at.slice(0, 16).replace('T', ' ') : '--'}</td>
               <td>
-                <button type="button" class="btn-secondary" style="padding: 3px 8px; font-size: 11.5px;" onclick="selectAshaToken('${t.token_id}')">
+                <button type="button" class="btn-secondary" style="padding: 3px 8px; font-size: 11.5px;" onclick="lookupAndLoadAshaToken('${t.token_id}'); closeAshaTokensModal();">
                   Select for Triage
                 </button>
               </td>
@@ -2208,31 +2870,8 @@ function closeAshaTokensModal() {
   if (modal) modal.style.display = 'none';
 }
 
-function selectAshaToken(tokenId) {
-  const token = state.ashaTokens.find(t => t.token_id === tokenId);
-  if (!token) return;
-
-  state.activeTokenId = token.token_id;
-  setText('current-token-code', token.token_id);
-
-  // Pre-fill patient intake fields with token data
-  const nameInput = document.getElementById('patient-name');
-  const phoneInput = document.getElementById('patient-phone');
-  const villageInput = document.getElementById('patient-village');
-  const ageInput = document.getElementById('patient-age');
-  const genderInput = document.getElementById('patient-gender');
-
-  if (nameInput) nameInput.value = token.patient_name || '';
-  if (phoneInput) phoneInput.value = token.phone || '';
-  if (villageInput) villageInput.value = token.village || '';
-  if (ageInput && token.age) ageInput.value = token.age;
-  if (genderInput && token.gender) genderInput.value = token.gender;
-
-  closeAshaTokensModal();
-}
-
 // ==========================================================================
-// Self Patient "My Health & Family Vault" Controller
+// User Portal: Self vs. Family Member Profiles & Isolated Records
 // ==========================================================================
 
 async function loadFamilyMembers(userId) {
@@ -2243,11 +2882,16 @@ async function loadFamilyMembers(userId) {
     const data = await res.json();
     state.familyMembers = data.family_members || [];
 
-    // Default select primary 'Self' member if none selected
+    // Ensure primary 'Self' profile exists
     if (!state.activeFamilyMember && state.familyMembers.length > 0) {
       state.activeFamilyMember = state.familyMembers.find(m => m.relation === 'Self') || state.familyMembers[0];
     }
     renderFamilyPills();
+
+    // Auto load isolated records for default selected profile
+    if (state.activeFamilyMember) {
+      selectFamilyMember(state.activeFamilyMember.member_id);
+    }
   } catch (e) {
     console.warn('Could not load family vault:', e);
   }
@@ -2258,23 +2902,24 @@ function renderFamilyPills() {
   if (!container) return;
 
   if (!state.familyMembers || state.familyMembers.length === 0) {
-    container.innerHTML = '<div style="font-size: 12.5px; color: var(--text-muted);">No members registered. Click "+ Add Family Member" to add spouse, child, or parent.</div>';
+    container.innerHTML = '<div style="font-size: 12.5px; color: var(--text-muted);">No members registered yet.</div>';
     return;
   }
 
   container.innerHTML = state.familyMembers.map(m => {
     const isSelected = state.activeFamilyMember && state.activeFamilyMember.member_id === m.member_id;
     let icon = '👤';
-    if (m.relation === 'Child') icon = '👧';
+    if (m.relation === 'Self') icon = '👤';
+    else if (m.relation === 'Child') icon = '👧';
     else if (m.relation === 'Parent') icon = '👵';
     else if (m.relation === 'Spouse') icon = '❤️';
 
-    const meta = m.age ? ` (${m.age} yrs)` : '';
+    const meta = m.relation === 'Self' ? 'Myself (Self)' : `${m.relation}${m.age ? ` (${m.age} yrs)` : ''}`;
     return `
-      <div class="family-pill ${isSelected ? 'active' : ''}" onclick="selectFamilyMember('${m.member_id}')">
+      <div class="member-chip ${isSelected ? 'active' : ''}" onclick="selectFamilyMember('${m.member_id}')">
         <span>${icon}</span>
         <span>${escapeHtml(m.name)}</span>
-        <span class="pill-meta">${escapeHtml(m.relation)}${meta}</span>
+        <span class="chip-relation">${escapeHtml(meta)}</span>
       </div>
     `;
   }).join('');
@@ -2291,6 +2936,8 @@ function selectFamilyMember(memberId) {
   const nameInput = document.getElementById('patient-name');
   const ageInput = document.getElementById('patient-age');
   const genderInput = document.getElementById('patient-gender');
+  const villageInput = document.getElementById('patient-village');
+  const phoneInput = document.getElementById('patient-phone');
   const pregChk = document.getElementById('chk-pregnant');
   const diabChk = document.getElementById('chk-diabetic');
   const hyperChk = document.getElementById('chk-hypertension');
@@ -2300,6 +2947,8 @@ function selectFamilyMember(memberId) {
   if (nameInput) nameInput.value = member.name;
   if (ageInput && member.age) ageInput.value = member.age;
   if (genderInput && member.gender) genderInput.value = member.gender;
+  if (villageInput && state.currentUser && state.currentUser.village) villageInput.value = state.currentUser.village;
+  if (phoneInput && state.currentUser && state.currentUser.phone) phoneInput.value = state.currentUser.phone;
   if (pregChk) pregChk.checked = Boolean(member.is_pregnant);
 
   // Set comorbidities
@@ -2311,6 +2960,61 @@ function selectFamilyMember(memberId) {
   // Set allergies
   if (allergyInput) {
     allergyInput.value = (member.allergies || []).join(', ');
+  }
+
+  // Update isolated records header
+  const recordsNameEl = document.getElementById('active-profile-records-name');
+  if (recordsNameEl) {
+    recordsNameEl.innerText = member.relation === 'Self' ? 'Myself (Self)' : `${member.name} (${member.relation})`;
+  }
+
+  // Load private isolated records strictly for this member
+  const uid = state.currentUser ? state.currentUser.user_id : 'USR-1082';
+  const queryMemId = member.relation === 'Self' ? 'SELF' : member.member_id;
+  loadIsolatedVaultRecords(uid, queryMemId);
+}
+
+async function loadIsolatedVaultRecords(userId, memberId) {
+  const listEl = document.getElementById('active-profile-records-list');
+  if (!listEl) return;
+
+  try {
+    const res = await fetch(`/api/auth/vault/history?user_id=${encodeURIComponent(userId)}&family_member_id=${encodeURIComponent(memberId)}`);
+    if (!res.ok) throw new Error('Could not load vault records');
+    const data = await res.json();
+    const records = data.records || [];
+
+    if (records.length === 0) {
+      listEl.innerHTML = '<div style="font-size: 12px; color: var(--text-muted); padding: 8px 0;">No previous consultations recorded for this profile yet. Complete a symptom check to record your first visit.</div>';
+      return;
+    }
+
+    listEl.innerHTML = records.map(r => {
+      let riskColor = '#059669';
+      let riskBg = '#ecfdf5';
+      if (r.risk_level === 'High') { riskColor = '#dc2626'; riskBg = '#fef2f2'; }
+      else if (r.risk_level === 'Medium') { riskColor = '#d97706'; riskBg = '#fffbeb'; }
+
+      const dateStr = r.created_at ? r.created_at.slice(0, 16).replace('T', ' ') : 'Record';
+      return `
+        <div class="isolated-record-card">
+          <div>
+            <strong style="color: #1e3a8a;">${escapeHtml(r.condition || 'Consultation')}</strong>
+            <span style="font-size: 11px; color: var(--text-muted); margin-left: 6px;">(${escapeHtml(dateStr)})</span>
+            <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 2px;">
+              Symptoms: ${escapeHtml((r.symptoms || '').slice(0, 50))}...
+            </div>
+          </div>
+          <div style="display: flex; gap: 8px; align-items: center;">
+            <span style="font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 4px; background: ${riskBg}; color: ${riskColor};">
+              ${escapeHtml(r.risk_level)}
+            </span>
+          </div>
+        </div>
+      `;
+    }).join('');
+  } catch (err) {
+    listEl.innerHTML = `<div style="font-size: 12px; color: var(--risk-high);">Could not load private records: ${err.message}</div>`;
   }
 }
 
@@ -2362,6 +3066,346 @@ async function handleAddFamilySubmit(event) {
   } catch (err) {
     alert(`Error: ${err.message}`);
   }
+}
+
+// ==========================================================================
+// System Administrator Master Universal Access Dashboard
+// ==========================================================================
+
+async function loadAdminDashboard() {
+  await Promise.all([
+    refreshAdminStats(),
+    refreshAdminRecords(),
+    refreshAdminUsers(),
+    refreshAdminTokens()
+  ]);
+}
+
+async function refreshAdminData() {
+  await loadAdminDashboard();
+  alert('✓ Master administration stream refreshed successfully.');
+}
+
+async function refreshAdminStats() {
+  try {
+    const res = await fetch('/api/auth/admin/stats');
+    if (!res.ok) return;
+    const data = await res.json();
+    state.adminStats = data.stats;
+    renderAdminKPIs(data.stats);
+  } catch (e) {
+    console.warn('Could not load admin stats:', e);
+  }
+}
+
+function renderAdminKPIs(stats) {
+  const container = document.getElementById('admin-kpis-container');
+  if (!container || !stats) return;
+
+  const totalUsers = stats.total_users || 0;
+  const totalFamily = stats.total_family_members || 0;
+  const totalTokens = stats.total_tokens || 0;
+  const totalConsults = stats.total_consultations || 0;
+  const highRisk = (stats.risk_breakdown && stats.risk_breakdown['High']) || 0;
+  const villages = stats.villages_count || 0;
+
+  container.innerHTML = `
+    <div class="admin-kpi-card">
+      <span class="admin-kpi-label">Total Users</span>
+      <span class="admin-kpi-val">${totalUsers}</span>
+      <span class="admin-kpi-sub">Across All Roles</span>
+    </div>
+    <div class="admin-kpi-card">
+      <span class="admin-kpi-label">Family Vaults</span>
+      <span class="admin-kpi-val">${totalFamily}</span>
+      <span class="admin-kpi-sub">Dependents Tracked</span>
+    </div>
+    <div class="admin-kpi-card">
+      <span class="admin-kpi-label">Active Tokens</span>
+      <span class="admin-kpi-val" style="color: #0f766e;">${totalTokens}</span>
+      <span class="admin-kpi-sub">ASHA Field Intake</span>
+    </div>
+    <div class="admin-kpi-card">
+      <span class="admin-kpi-label">Consultations</span>
+      <span class="admin-kpi-val">${totalConsults}</span>
+      <span class="admin-kpi-sub">Universal Stream</span>
+    </div>
+    <div class="admin-kpi-card">
+      <span class="admin-kpi-label">Critical High Risk</span>
+      <span class="admin-kpi-val" style="color: #dc2626;">${highRisk}</span>
+      <span class="admin-kpi-sub">Urgent Referrals</span>
+    </div>
+    <div class="admin-kpi-card">
+      <span class="admin-kpi-label">Villages Covered</span>
+      <span class="admin-kpi-val" style="color: #0284c7;">${villages}</span>
+      <span class="admin-kpi-sub">Rural Districts</span>
+    </div>
+  `;
+}
+
+let adminCurrentSearch = '';
+let adminCurrentRisk = 'all';
+
+async function refreshAdminRecords() {
+  try {
+    let url = `/api/auth/admin/records?limit=150`;
+    if (adminCurrentSearch) url += `&search=${encodeURIComponent(adminCurrentSearch)}`;
+    if (adminCurrentRisk && adminCurrentRisk !== 'all') url += `&risk_level=${encodeURIComponent(adminCurrentRisk)}`;
+
+    const res = await fetch(url);
+    if (!res.ok) return;
+    const data = await res.json();
+    state.adminRecords = data.records || [];
+    setText('admin-records-count', `${state.adminRecords.length} Consultations`);
+    renderAdminRecordsTable(state.adminRecords);
+  } catch (e) {
+    console.warn('Could not load admin records:', e);
+  }
+}
+
+function renderAdminRecordsTable(records) {
+  const tbody = document.getElementById('admin-records-table-body');
+  if (!tbody) return;
+
+  if (!records || records.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="9" style="text-align: center; padding: 24px; color: var(--text-muted);">No consultations found matching current filter.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = records.map(r => {
+    let riskBadge = `<span style="background: #ecfdf5; color: #059669; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11px;">Low</span>`;
+    if (r.risk_level === 'High') {
+      riskBadge = `<span style="background: #fef2f2; color: #dc2626; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11px;">🔴 High Urgent</span>`;
+    } else if (r.risk_level === 'Medium') {
+      riskBadge = `<span style="background: #fffbeb; color: #d97706; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11px;">🟡 Medium</span>`;
+    }
+
+    let srcBadge = '<span class="source-badge self">Self-Care</span>';
+    if (r.token_id) {
+      srcBadge = `<span class="source-badge token">🎟️ ${escapeHtml(r.token_id)}</span>`;
+    } else if (r.family_member_name) {
+      srcBadge = `<span class="source-badge family">👨‍👩‍👧 ${escapeHtml(r.family_member_name)}</span>`;
+    }
+
+    const dateStr = r.created_at ? r.created_at.slice(0, 16).replace('T', ' ') : '--';
+
+    return `
+      <tr>
+        <td><strong style="font-family: monospace;">#${r.id}</strong></td>
+        <td><span style="font-size: 12px; color: var(--text-muted);">${escapeHtml(dateStr)}</span></td>
+        <td><strong>${escapeHtml(r.patient_name || 'Patient')}</strong></td>
+        <td>${srcBadge}</td>
+        <td>${escapeHtml(r.village || 'N/A')}</td>
+        <td style="max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(r.symptoms)}">
+          ${escapeHtml(r.symptoms)}
+        </td>
+        <td><span style="color: var(--primary); font-weight: 600;">${escapeHtml(r.condition || 'General')}</span></td>
+        <td>${riskBadge}</td>
+        <td>
+          <button type="button" class="btn-secondary" style="padding: 3px 8px; font-size: 11px;" onclick="openAdminRecordDetail(${r.id})">
+            🔍 Audit
+          </button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function refreshAdminUsers() {
+  try {
+    const res = await fetch('/api/auth/admin/users');
+    if (!res.ok) return;
+    const data = await res.json();
+    state.adminUsers = data.users || [];
+    setText('admin-users-count', `${state.adminUsers.length} Users`);
+    renderAdminUsersTable(state.adminUsers);
+  } catch (e) {
+    console.warn('Could not load admin users:', e);
+  }
+}
+
+function renderAdminUsersTable(users) {
+  const tbody = document.getElementById('admin-users-table-body');
+  if (!tbody) return;
+
+  if (!users || users.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: var(--text-muted); padding: 12px;">No registered users found.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = users.map(u => {
+    let roleBadge = `<span style="background: #eff6ff; color: #1d4ed8; padding: 2px 6px; border-radius: 4px; font-size: 11px; font-weight: 700;">Patient</span>`;
+    if (u.role === 'asha') {
+      roleBadge = `<span style="background: #f0fdfa; color: #0f766e; padding: 2px 6px; border-radius: 4px; font-size: 11px; font-weight: 700;">ASHA Worker</span>`;
+    } else if (u.role === 'admin') {
+      roleBadge = `<span style="background: #faf5ff; color: #7e22ce; padding: 2px 6px; border-radius: 4px; font-size: 11px; font-weight: 700;">Admin</span>`;
+    }
+
+    const famCount = u.family_count > 0 ? `<strong>${u.family_count} members</strong>` : '<span style="color: var(--text-muted);">None</span>';
+
+    return `
+      <tr>
+        <td><span style="font-family: monospace; font-size: 12px;">${escapeHtml(u.user_id)}</span></td>
+        <td><strong>${escapeHtml(u.full_name)}</strong></td>
+        <td>${roleBadge}</td>
+        <td>${escapeHtml(u.village || 'N/A')}</td>
+        <td>${famCount}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function refreshAdminTokens() {
+  try {
+    const res = await fetch('/api/auth/admin/tokens');
+    if (!res.ok) return;
+    const data = await res.json();
+    state.adminTokens = data.tokens || [];
+    setText('admin-tokens-count', `${state.adminTokens.length} Tokens`);
+    renderAdminTokensTable(state.adminTokens);
+  } catch (e) {
+    console.warn('Could not load admin tokens:', e);
+  }
+}
+
+function renderAdminTokensTable(tokens) {
+  const tbody = document.getElementById('admin-tokens-table-body');
+  if (!tbody) return;
+
+  if (!tokens || tokens.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: var(--text-muted); padding: 12px;">No tokens issued yet.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = tokens.map(t => `
+    <tr>
+      <td><span class="token-code-badge">${escapeHtml(t.token_id)}</span></td>
+      <td><strong>${escapeHtml(t.patient_name)}</strong></td>
+      <td><span style="font-size: 11.5px; color: var(--text-muted);">${escapeHtml(t.asha_worker_id)}</span></td>
+      <td>${escapeHtml(t.village || 'N/A')}</td>
+      <td>${t.created_at ? t.created_at.slice(0, 16).replace('T', ' ') : '--'}</td>
+    </tr>
+  `).join('');
+}
+
+let adminSearchDebounce = null;
+function handleAdminSearch(val) {
+  adminCurrentSearch = val.trim();
+  clearTimeout(adminSearchDebounce);
+  adminSearchDebounce = setTimeout(() => {
+    refreshAdminRecords();
+  }, 250);
+}
+
+function handleAdminRiskFilter(val) {
+  adminCurrentRisk = val;
+  refreshAdminRecords();
+}
+
+async function openAdminRecordDetail(recordId) {
+  const modal = document.getElementById('admin-detail-modal');
+  const body = document.getElementById('admin-detail-modal-body');
+  if (!modal || !body) return;
+
+  body.innerHTML = '<div style="text-align: center; padding: 24px; color: var(--text-muted);">Loading full clinical audit record...</div>';
+  modal.style.display = 'flex';
+
+  try {
+    const res = await fetch(`/api/history/${recordId}`);
+    if (!res.ok) throw new Error('Could not fetch consultation details');
+    const rec = await res.json();
+
+    const meds = rec.generic_medicines || [];
+    const reasons = rec.risk_reasons || [];
+    const conditions = rec.top_conditions || [];
+
+    body.innerHTML = `
+      <div style="background: #f8fafc; border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+          <div>
+            <h3 style="font-family: var(--font-heading); font-size: 18px; color: var(--text-main);">
+              ${escapeHtml(rec.patient_name || 'Patient')}
+            </h3>
+            <div style="font-size: 12px; color: var(--text-muted); margin-top: 2px;">
+              Age: ${rec.age || 'N/A'} • Gender: ${rec.gender || 'N/A'} • Village: ${escapeHtml(rec.village || 'N/A')}
+            </div>
+          </div>
+          <div>
+            <span style="font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 6px; background: ${rec.risk_level === 'High' ? '#fef2f2' : (rec.risk_level === 'Medium' ? '#fffbeb' : '#ecfdf5')}; color: ${rec.risk_level === 'High' ? '#dc2626' : (rec.risk_level === 'Medium' ? '#d97706' : '#059669')};">
+              ${escapeHtml(rec.risk_level)} Risk Acuity
+            </span>
+          </div>
+        </div>
+
+        <div style="display: flex; gap: 12px; margin-top: 10px; font-size: 11.5px; color: var(--text-muted); flex-wrap: wrap;">
+          <span><strong>Record ID:</strong> #${rec.id}</span>
+          <span><strong>Consultation Date:</strong> ${rec.created_at ? rec.created_at.slice(0, 19).replace('T', ' ') : 'N/A'}</span>
+          <span><strong>User ID:</strong> ${escapeHtml(rec.user_id || 'Direct')}</span>
+          <span><strong>Token ID:</strong> ${escapeHtml(rec.token_id || 'N/A')}</span>
+        </div>
+      </div>
+
+      <div style="margin-bottom: 16px;">
+        <div style="font-size: 12px; font-weight: 700; text-transform: uppercase; color: var(--text-muted); margin-bottom: 4px;">Symptoms Reported:</div>
+        <div style="background: #ffffff; border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; font-size: 13px;">
+          ${escapeHtml(rec.symptoms || '')}
+        </div>
+      </div>
+
+      <div style="margin-bottom: 16px;">
+        <div style="font-size: 12px; font-weight: 700; text-transform: uppercase; color: var(--text-muted); margin-bottom: 4px;">Predicted Primary Condition:</div>
+        <div style="font-size: 15px; font-weight: 700; color: var(--primary);">
+          ${escapeHtml(rec.condition || 'General Evaluation')}
+          <span style="font-size: 12px; color: var(--text-muted); font-weight: 500; margin-left: 6px;">(${Math.round((rec.confidence || 0.8) * 100)}% ML Confidence)</span>
+        </div>
+      </div>
+
+      ${reasons.length > 0 ? `
+        <div style="margin-bottom: 16px;">
+          <div style="font-size: 12px; font-weight: 700; text-transform: uppercase; color: var(--text-muted); margin-bottom: 4px;">Clinical Risk Explanations:</div>
+          <ul style="padding-left: 18px; font-size: 12.5px; color: var(--text-main);">
+            ${reasons.map(r => `<li style="margin-bottom: 4px;">${escapeHtml(r)}</li>`).join('')}
+          </ul>
+        </div>
+      ` : ''}
+
+      ${rec.longitudinal_alert ? `
+        <div style="background: #fff1f2; border: 1px solid #fecdd3; border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; font-size: 12px; color: #be123c;">
+          <strong>Longitudinal Progression Alert:</strong> ${escapeHtml(rec.longitudinal_alert)}
+        </div>
+      ` : ''}
+
+      ${meds.length > 0 ? `
+        <div style="margin-bottom: 16px;">
+          <div style="font-size: 12px; font-weight: 700; text-transform: uppercase; color: var(--text-muted); margin-bottom: 4px;">Pradhan Mantri Jan Aushadhi Generic Equivalents:</div>
+          <div style="display: grid; gap: 8px;">
+            ${meds.map(m => `
+              <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; padding: 8px 12px; font-size: 12px; display: flex; justify-content: space-between; align-items: center;">
+                <div>
+                  <strong>${escapeHtml(m.name)}</strong> (${escapeHtml(m.type)})
+                  <div style="color: var(--text-muted); font-size: 11px;">${escapeHtml(m.purpose)}</div>
+                </div>
+                <span style="font-size: 11px; font-weight: 700; color: #166534; background: #dcfce7; padding: 2px 6px; border-radius: 4px;">
+                  ${escapeHtml(m.savings || '50-80% Jan Aushadhi Savings')}
+                </span>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+
+      <div style="margin-top: 20px; display: flex; justify-content: flex-end; gap: 8px;">
+        <button type="button" class="btn-secondary" onclick="closeAdminDetailModal()">Close Audit</button>
+      </div>
+    `;
+  } catch (err) {
+    body.innerHTML = `<div style="color: var(--risk-high); padding: 16px;">Failed to load record: ${err.message}</div>`;
+  }
+}
+
+function closeAdminDetailModal() {
+  const modal = document.getElementById('admin-detail-modal');
+  if (modal) modal.style.display = 'none';
 }
 
 

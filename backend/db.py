@@ -115,7 +115,8 @@ def init_db():
             "user_id": "TEXT",
             "family_member_id": "TEXT",
             "family_member_name": "TEXT",
-            "token_id": "TEXT"
+            "token_id": "TEXT",
+            "offline_report_data": "TEXT"
         }
         for col_name, col_type in new_cols.items():
             if col_name not in existing_cols:
@@ -226,8 +227,11 @@ def get_or_create_patient(
         cursor = conn.cursor()
         patient = None
 
-        if clean_phone:
-            cursor.execute("SELECT * FROM patients WHERE phone = ?", (clean_phone,))
+        if clean_phone and clean_name:
+            cursor.execute(
+                "SELECT * FROM patients WHERE phone = ? AND LOWER(name) = LOWER(?)",
+                (clean_phone, clean_name)
+            )
             patient = cursor.fetchone()
 
         if not patient and clean_name and clean_village:
@@ -329,23 +333,81 @@ def get_patient_by_id(patient_id: str) -> Optional[Dict[str, Any]]:
             res["comorbidities"], res["allergies"] = [], []
         return res
 
-def get_patient_consultations(patient_id: str, limit: int = 20) -> List[Dict[str, Any]]:
+def get_patient_consultations(
+    patient_id: str,
+    user_id: Optional[str] = None,
+    family_member_id: Optional[str] = None,
+    token_id: Optional[str] = None,
+    role: Optional[str] = None,
+    limit: int = 25
+) -> List[Dict[str, Any]]:
     with get_db() as conn:
         cursor = conn.cursor()
-        cursor.execute("""
-            SELECT * FROM triage_records 
-            WHERE patient_id = ? 
-            ORDER BY id DESC LIMIT ?
-        """, (patient_id, limit))
+        clean_id = (patient_id or "").strip()
+        clean_tok = (token_id or "").strip()
+        clean_uid = (user_id or "").strip()
+        clean_fid = (family_member_id or "").strip()
+
+        # 1. User/Patient Privacy Scope: Must strictly belong to the user's account & chosen profile
+        if role == "patient" or clean_uid:
+            if clean_fid and clean_fid.upper() not in ["SELF", "ALL"]:
+                cursor.execute("""
+                    SELECT * FROM triage_records 
+                    WHERE user_id = ? AND family_member_id = ?
+                    ORDER BY id DESC LIMIT ?
+                """, (clean_uid, clean_fid, limit))
+            elif "SELF" in clean_id.upper() or clean_fid.upper() == "SELF":
+                cursor.execute("""
+                    SELECT * FROM triage_records 
+                    WHERE user_id = ? AND (family_member_id IS NULL OR family_member_id = '' OR family_member_id LIKE '%SELF%')
+                    ORDER BY id DESC LIMIT ?
+                """, (clean_uid, limit))
+            elif clean_id.startswith("FAM-"):
+                cursor.execute("""
+                    SELECT * FROM triage_records 
+                    WHERE user_id = ? AND family_member_id = ?
+                    ORDER BY id DESC LIMIT ?
+                """, (clean_uid, clean_id, limit))
+            else:
+                cursor.execute("""
+                    SELECT * FROM triage_records 
+                    WHERE user_id = ? AND (family_member_id = ? OR patient_id = ?)
+                    ORDER BY id DESC LIMIT ?
+                """, (clean_uid, clean_id, clean_id, limit))
+
+        # 2. ASHA Worker Privacy Scope: Scoped strictly by Token Number
+        elif role == "asha" or clean_tok or clean_id.startswith("TK-"):
+            target_token = clean_tok or clean_id
+            cursor.execute("""
+                SELECT * FROM triage_records 
+                WHERE token_id = ?
+                ORDER BY id DESC LIMIT ?
+            """, (target_token, limit))
+
+        # 3. Administrator Universal Access Scope
+        else:
+            if "SELF" in clean_id.upper():
+                cursor.execute("""
+                    SELECT * FROM triage_records 
+                    WHERE family_member_id = ? OR patient_id = ? OR family_member_id LIKE '%SELF%'
+                    ORDER BY id DESC LIMIT ?
+                """, (clean_id, clean_id, limit))
+            else:
+                cursor.execute("""
+                    SELECT * FROM triage_records 
+                    WHERE patient_id = ? OR token_id = ? OR family_member_id = ?
+                    ORDER BY id DESC LIMIT ?
+                """, (clean_id, clean_id, clean_id, limit))
+
         records = []
         for r in cursor.fetchall():
             rec = dict(r)
             try:
-                rec["precautions"] = json.loads(rec["precautions"]) if rec["precautions"] else []
+                rec["precautions"] = json.loads(rec["precautions"]) if rec.get("precautions") else []
             except Exception:
                 rec["precautions"] = []
             try:
-                rec["generic_medicines"] = json.loads(rec["generic_medicines"]) if rec["generic_medicines"] else []
+                rec["generic_medicines"] = json.loads(rec["generic_medicines"]) if rec.get("generic_medicines") else []
             except Exception:
                 rec["generic_medicines"] = []
             try:
@@ -356,8 +418,163 @@ def get_patient_consultations(patient_id: str, limit: int = 20) -> List[Dict[str
                 rec["risk_reasons"] = json.loads(rec["risk_reasons"]) if rec.get("risk_reasons") else []
             except Exception:
                 rec["risk_reasons"] = []
+            try:
+                rec["offline_report_data"] = json.loads(rec["offline_report_data"]) if rec.get("offline_report_data") else None
+            except Exception:
+                rec["offline_report_data"] = None
             records.append(rec)
         return records
+
+def list_patients_scoped(
+    role: Optional[str] = None,
+    user_id: Optional[str] = None,
+    family_member_id: Optional[str] = None,
+    token_id: Optional[str] = None,
+    asha_worker_id: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = 50
+) -> List[Dict[str, Any]]:
+    """
+    Returns patient registry records strictly scoped according to authentication role:
+    - User/Patient: Only Self or chosen family member's isolated records.
+    - ASHA Worker: Only records according to verified Token Number (strict token data isolation).
+    - Admin: Universal access to all records across the system.
+    """
+    with get_db() as conn:
+        cursor = conn.cursor()
+
+        # 1. User / Patient Flow (Self vs. Family Member)
+        if role == "patient" or (user_id and role != "admin"):
+            uid = user_id.strip()
+
+            # If a specific profile (Self or Family Member) is chosen or defaulted
+            target_fid = (family_member_id or "SELF").strip()
+            
+            if target_fid.upper() == "SELF" or "SELF" in target_fid.upper():
+                cursor.execute("""
+                    SELECT * FROM family_members 
+                    WHERE user_id = ? AND (relation = 'Self' OR member_id LIKE '%SELF%')
+                    LIMIT 1
+                """, (uid,))
+                mem = cursor.fetchone()
+                name = mem["name"] if mem else "Self (User)"
+                age = mem["age"] if mem else None
+                gender = mem["gender"] if mem else None
+                mid = mem["member_id"] if mem else f"FAM-{uid}-SELF"
+                relation = "Self"
+
+                # Consultations strictly for Self
+                cursor.execute("""
+                    SELECT * FROM triage_records 
+                    WHERE user_id = ? AND (family_member_id IS NULL OR family_member_id = '' OR family_member_id LIKE '%SELF%')
+                    ORDER BY id DESC LIMIT ?
+                """, (uid, limit))
+                consults = [dict(c) for c in cursor.fetchall()]
+                visit_count = len(consults)
+                latest_risk = consults[0]["risk_level"] if consults else "None"
+                latest_condition = consults[0]["condition"] if consults else "No recorded consultations"
+                last_visit = consults[0]["created_at"] if consults else None
+                village = consults[0]["village"] if consults else "Registered User"
+
+                return [{
+                    "patient_id": mid,
+                    "name": name,
+                    "relation": relation,
+                    "phone": None,
+                    "village": village,
+                    "age": age,
+                    "gender": gender,
+                    "visit_count": visit_count,
+                    "last_visit": last_visit,
+                    "latest_risk": latest_risk,
+                    "latest_condition": latest_condition,
+                    "consultations": consults,
+                    "is_family_vault": True
+                }]
+            else:
+                cursor.execute("""
+                    SELECT * FROM family_members 
+                    WHERE user_id = ? AND member_id = ?
+                    LIMIT 1
+                """, (uid, target_fid))
+                mem = cursor.fetchone()
+                if not mem:
+                    return []
+                name = mem["name"]
+                age = mem["age"]
+                gender = mem["gender"]
+                mid = mem["member_id"]
+                relation = mem["relation"]
+
+                # Consultations strictly for this specific family member
+                cursor.execute("""
+                    SELECT * FROM triage_records 
+                    WHERE user_id = ? AND family_member_id = ?
+                    ORDER BY id DESC LIMIT ?
+                """, (uid, target_fid, limit))
+
+                consults = [dict(c) for c in cursor.fetchall()]
+                visit_count = len(consults)
+                latest_risk = consults[0]["risk_level"] if consults else "None"
+                latest_condition = consults[0]["condition"] if consults else "No recorded consultations"
+                last_visit = consults[0]["created_at"] if consults else None
+                village = consults[0]["village"] if consults else "Family Vault"
+
+                return [{
+                    "patient_id": mid,
+                    "name": name,
+                    "relation": relation,
+                    "phone": None,
+                    "village": village,
+                    "age": age,
+                    "gender": gender,
+                    "visit_count": visit_count,
+                    "last_visit": last_visit,
+                    "latest_risk": latest_risk,
+                    "latest_condition": latest_condition,
+                    "consultations": consults,
+                    "is_family_vault": True
+                }]
+
+        # 2. ASHA Worker Flow (Scoped strictly by Token Number)
+        elif role == "asha" or token_id or asha_worker_id:
+            # If specific token ID is requested or provided
+            if token_id and token_id.strip():
+                clean_tid = token_id.strip()
+                cursor.execute("SELECT * FROM patient_tokens WHERE token_id = ?", (clean_tid,))
+                tok = cursor.fetchone()
+                if not tok:
+                    return []
+
+                cursor.execute("SELECT * FROM triage_records WHERE token_id = ? ORDER BY id DESC LIMIT ?", (clean_tid, limit))
+                consults = [dict(c) for c in cursor.fetchall()]
+                visit_count = len(consults)
+                latest_risk = consults[0]["risk_level"] if consults else "None"
+                latest_condition = consults[0]["condition"] if consults else "Token Active (No Triage Recorded)"
+                last_visit = consults[0]["created_at"] if consults else tok["created_at"]
+
+                return [{
+                    "patient_id": tok["token_id"],
+                    "token_id": tok["token_id"],
+                    "name": tok["patient_name"],
+                    "phone": tok["phone"],
+                    "village": tok["village"],
+                    "age": tok["age"],
+                    "gender": tok["gender"],
+                    "visit_count": visit_count,
+                    "last_visit": last_visit,
+                    "latest_risk": latest_risk,
+                    "latest_condition": latest_condition,
+                    "consultations": consults,
+                    "is_asha_token": True
+                }]
+            else:
+                # When no token number is entered, return empty list to enforce data isolation by token number
+                return []
+
+        # 3. System Administrator Flow (Universal Access to Everything)
+        else:
+            return list_patients(search=search, limit=limit)
 
 # --- Longitudinal Risk Engine ---
 
@@ -413,22 +630,41 @@ def evaluate_longitudinal_risk(
     is_escalated = False
     alert_message = None
 
+    # Clinical rules for longitudinal escalation:
+    # Acute self-limiting illnesses (common fever, cold, headache) naturally occur in rural populations.
+    # An escalation from Medium to High requires true persistent/chronic markers or multi-visit recurrence (>= 2 prior visits).
+    is_mild_episode = bool(re.search(r'\b(mild|slight|low\s+grade|cold|halka)\b', current_symptoms.lower()))
+    has_chronic_cue = bool(re.search(r'\b(persistent|chronic|weeks?|not\s+resolving|unresolved|constant|continuous)\b', current_symptoms.lower()))
+
     if relevant_visits >= 1 and recurring_found:
         sym_list_str = ", ".join(f"'{s}'" for s in sorted(recurring_found)[:3])
         if baseline_risk == "Low":
-            escalated_risk = "Medium"
-            is_escalated = True
-            alert_message = (
-                f"Longitudinal Alert: Key symptoms ({sym_list_str}) have recurred across {relevant_visits + 1} visits in the last 60 days. "
-                "Risk escalated from Low to Medium. Recommend healthcare worker or clinical consultation."
-            )
+            if relevant_visits >= 2 or has_chronic_cue:
+                escalated_risk = "Medium"
+                is_escalated = True
+                alert_message = (
+                    f"Longitudinal Alert: Key symptoms ({sym_list_str}) have recurred across {relevant_visits + 1} visits in the last 60 days. "
+                    "Risk escalated from Low to Medium. Recommend healthcare worker or clinical consultation."
+                )
+            else:
+                alert_message = (
+                    f"Patient History Context: Similar acute symptom ({sym_list_str}) noted in prior consultation ({past_records[0]['created_at'][:10]}). "
+                    "Monitor for resolution within 3 to 5 days."
+                )
         elif baseline_risk == "Medium":
-            escalated_risk = "High"
-            is_escalated = True
-            alert_message = (
-                f"Longitudinal Alert: Persistent symptoms ({sym_list_str}) detected across {relevant_visits + 1} consultations in the last 60 days. "
-                "Indicates a potentially progressing or chronic illness. Risk escalated to High. Immediate PHC evaluation advised."
-            )
+            # Only escalate to High if recurrent across >= 2 prior visits (>= 3 total consultations) or explicitly chronic/non-resolving, AND not mild
+            if (relevant_visits >= 2 or has_chronic_cue) and not is_mild_episode:
+                escalated_risk = "High"
+                is_escalated = True
+                alert_message = (
+                    f"Longitudinal Alert: Persistent symptoms ({sym_list_str}) detected across {relevant_visits + 1} consultations in the last 60 days. "
+                    "Indicates a potentially progressing or chronic illness. Risk escalated to High. Immediate PHC evaluation advised."
+                )
+            else:
+                alert_message = (
+                    f"Longitudinal Context: Documented prior consultation with symptom ({sym_list_str}) on {past_records[0]['created_at'][:10]}. "
+                    "Outpatient clinical review recommended if fever or symptoms do not resolve within 48 to 72 hours."
+                )
         else:
             alert_message = (
                 f"Longitudinal Alert: Recurring symptoms ({sym_list_str}) previously reported on {past_records[0]['created_at'][:10]}. "
@@ -468,7 +704,8 @@ def save_triage_record(
     user_id: Optional[str] = None,
     family_member_id: Optional[str] = None,
     family_member_name: Optional[str] = None,
-    token_id: Optional[str] = None
+    token_id: Optional[str] = None,
+    offline_report_data: Optional[Dict[str, Any]] = None
 ) -> int:
     with get_db() as conn:
         cursor = conn.cursor()
@@ -477,8 +714,8 @@ def save_triage_record(
                 patient_id, patient_name, age, gender, village, symptoms, risk_level,
                 confidence, condition, top_conditions, risk_reasons, emergency_override,
                 precautions, action_advice, generic_medicines, longitudinal_alert,
-                followup_date, referral_status, user_id, family_member_id, family_member_name, token_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                followup_date, referral_status, user_id, family_member_id, family_member_name, token_id, offline_report_data, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             patient_id,
             patient_name,
@@ -502,6 +739,7 @@ def save_triage_record(
             family_member_id,
             family_member_name,
             token_id,
+            json.dumps(offline_report_data) if offline_report_data else None,
             datetime.now().isoformat()
         ))
         conn.commit()
@@ -774,6 +1012,23 @@ def seed_default_users(cursor):
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (*m, datetime.now().isoformat()))
 
+    # 3. System Administrator Account (Universal Access)
+    cursor.execute("SELECT id FROM users WHERE username = 'admin@gramcare.gov.in'")
+    if not cursor.fetchone():
+        cursor.execute("""
+            INSERT INTO users (user_id, username, password_hash, full_name, role, phone, village, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            "ADM-001",
+            "admin@gramcare.gov.in",
+            hash_password("admin123"),
+            "Dr. Dhawal Sharma (Chief Medical Admin)",
+            "admin",
+            "9999900000",
+            "State Health Directorate",
+            datetime.now().isoformat()
+        ))
+
 def create_user(
     username: str,
     password: str,
@@ -893,6 +1148,21 @@ def get_family_members(user_id: str) -> List[Dict[str, Any]]:
                 m["comorbidities"], m["allergies"] = [], []
             members.append(m)
         return members
+
+def get_family_member_by_id(member_id: str) -> Optional[Dict[str, Any]]:
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM family_members WHERE member_id = ?", (member_id,))
+        row = cursor.fetchone()
+        if not row:
+            return None
+        m = dict(row)
+        try:
+            m["comorbidities"] = json.loads(m["comorbidities"]) if m.get("comorbidities") else []
+            m["allergies"] = json.loads(m["allergies"]) if m.get("allergies") else []
+        except Exception:
+            m["comorbidities"], m["allergies"] = [], []
+        return m
 
 def add_family_member(
     user_id: str,
@@ -1034,12 +1304,18 @@ def get_vault_records_for_user(
     """Fetches triage consultations strictly bound to user's credentials and family vault."""
     with get_db() as conn:
         cursor = conn.cursor()
-        if family_member_id:
+        if family_member_id and family_member_id.upper() not in ["SELF", "ALL"]:
             cursor.execute("""
                 SELECT * FROM triage_records 
                 WHERE user_id = ? AND family_member_id = ?
                 ORDER BY id DESC LIMIT ?
             """, (user_id, family_member_id, limit))
+        elif family_member_id and family_member_id.upper() == "SELF":
+            cursor.execute("""
+                SELECT * FROM triage_records 
+                WHERE user_id = ? AND (family_member_id IS NULL OR family_member_id LIKE '%SELF%' OR family_member_id = '')
+                ORDER BY id DESC LIMIT ?
+            """, (user_id, limit))
         else:
             cursor.execute("""
                 SELECT * FROM triage_records 
@@ -1060,6 +1336,103 @@ def get_vault_records_for_user(
                 pass
             records.append(rec)
         return records
+
+# --- Administrator Master Queries (Universal Access) ---
+
+def get_all_users(limit: int = 100) -> List[Dict[str, Any]]:
+    """Admin function: Retrieve all registered users across all roles."""
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT user_id, username, full_name, role, phone, village, created_at 
+            FROM users 
+            ORDER BY id DESC LIMIT ?
+        """, (limit,))
+        return [dict(r) for r in cursor.fetchall()]
+
+def get_all_patient_tokens(limit: int = 100) -> List[Dict[str, Any]]:
+    """Admin function: Retrieve all issued community patient tokens."""
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT * FROM patient_tokens 
+            ORDER BY id DESC LIMIT ?
+        """, (limit,))
+        return [dict(r) for r in cursor.fetchall()]
+
+def get_all_consultation_records_admin(limit: int = 150, search: Optional[str] = None, risk_level: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Admin function: Retrieve master stream of all consultations across all users, tokens, and villages."""
+    with get_db() as conn:
+        cursor = conn.cursor()
+        clauses = []
+        params = []
+        if search and search.strip():
+            s = f"%{search.strip().lower()}%"
+            clauses.append("(LOWER(patient_name) LIKE ? OR LOWER(patient_id) LIKE ? OR LOWER(village) LIKE ? OR LOWER(token_id) LIKE ? OR LOWER(user_id) LIKE ? OR LOWER(condition) LIKE ?)")
+            params.extend([s, s, s, s, s, s])
+        if risk_level and risk_level.strip() and risk_level.lower() != 'all':
+            clauses.append("LOWER(risk_level) = LOWER(?)")
+            params.append(risk_level.strip())
+
+        where_stmt = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        query = f"SELECT * FROM triage_records {where_stmt} ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+
+        cursor.execute(query, tuple(params))
+        rows = cursor.fetchall()
+        records = []
+        for r in rows:
+            rec = dict(r)
+            try:
+                rec["precautions"] = json.loads(rec["precautions"]) if rec.get("precautions") else []
+                rec["generic_medicines"] = json.loads(rec["generic_medicines"]) if rec.get("generic_medicines") else []
+                rec["top_conditions"] = json.loads(rec["top_conditions"]) if rec.get("top_conditions") else []
+                rec["risk_reasons"] = json.loads(rec["risk_reasons"]) if rec.get("risk_reasons") else []
+            except Exception:
+                pass
+            records.append(rec)
+        return records
+
+def get_admin_system_stats() -> Dict[str, Any]:
+    """Admin function: Compute overall system KPIs and analytics."""
+    with get_db() as conn:
+        cursor = conn.cursor()
+        # Users stats
+        cursor.execute("SELECT role, COUNT(*) as cnt FROM users GROUP BY role")
+        role_counts = {r["role"]: r["cnt"] for r in cursor.fetchall()}
+        total_users = sum(role_counts.values())
+
+        # Family members
+        cursor.execute("SELECT COUNT(*) as cnt FROM family_members")
+        total_family = cursor.fetchone()["cnt"]
+
+        # Tokens
+        cursor.execute("SELECT COUNT(*) as cnt FROM patient_tokens")
+        total_tokens = cursor.fetchone()["cnt"]
+
+        # Consultations
+        cursor.execute("SELECT COUNT(*) as cnt FROM triage_records")
+        total_consultations = cursor.fetchone()["cnt"]
+
+        # Risk breakdown
+        cursor.execute("SELECT risk_level, COUNT(*) as cnt FROM triage_records GROUP BY risk_level")
+        risk_counts = {r["risk_level"]: r["cnt"] for r in cursor.fetchall()}
+
+        # Unique villages
+        cursor.execute("SELECT DISTINCT village FROM triage_records WHERE village IS NOT NULL AND village != ''")
+        villages = [r["village"] for r in cursor.fetchall()]
+
+        return {
+            "total_users": total_users,
+            "roles": role_counts,
+            "total_family_members": total_family,
+            "total_tokens": total_tokens,
+            "total_consultations": total_consultations,
+            "risk_breakdown": risk_counts,
+            "villages_covered": villages,
+            "villages_count": len(villages)
+        }
+
 
 
 # --- Translation Cache Functions ---
